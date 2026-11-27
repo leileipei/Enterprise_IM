@@ -210,8 +210,12 @@ class RegistryTests(unittest.TestCase):
         directory=self.root/OWNER;stat=directory.stat()
         self.registry.add(self.Ref('directory',OWNER,str(directory),{'device':stat.st_dev,'inode':stat.st_ino}))
         import shutil
-        executable=directory/'sleep';shutil.copyfile('/bin/sleep',executable);executable.chmod(0o700)
-        proc=subprocess.Popen([str(executable),'30'],cwd=directory,start_new_session=True)
+        # Copied system binaries are launch-constrained on recent macOS (SIGKILL); build instead.
+        program=directory/'sleeper.go'
+        program.write_text('package main\nimport "time"\nfunc main(){time.Sleep(30*time.Second)}\n')
+        executable=directory/'sleeper'
+        subprocess.run([shutil.which('go'),'build','-o',str(executable),str(program)],check=True,capture_output=True,timeout=60)
+        proc=subprocess.Popen([str(executable)],cwd=directory,start_new_session=True)
         def stop():
             if proc.poll() is None:proc.terminate()
             proc.wait()
