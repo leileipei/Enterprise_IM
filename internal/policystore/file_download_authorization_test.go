@@ -179,7 +179,9 @@ func TestFileDownloadAuthorizationCrossOrganization(t *testing.T) {
 	c, s, m, req := directFileFixture(t)
 	grantPublisher(t, c)
 	run(t, c, "UPDATE conversations SET direct_high_membership_id=$2 WHERE id=$1", directA, targetM)
-	send := policy.Rule{ID: "send-allow", TenantID: tenantA, Effect: policy.EffectAllow, Action: policy.ActionSendMessage, SourceOrganizationID: orgA, TargetOrganizationID: orgA2, Bidirectional: true, RequestedBy: adminA, ApprovedBy: adminA, EffectiveFrom: at.Add(-time.Hour), EffectiveTo: at.Add(30 * 24 * time.Hour), Reason: "explicit"}
+	// Send is evaluated at the fixture clock while download authorization is
+	// evaluated at clock_timestamp(); the window must span both.
+	send := policy.Rule{ID: "send-allow", TenantID: tenantA, Effect: policy.EffectAllow, Action: policy.ActionSendMessage, SourceOrganizationID: orgA, TargetOrganizationID: orgA2, Bidirectional: true, RequestedBy: adminA, ApprovedBy: adminA, EffectiveFrom: at.Add(-time.Hour), EffectiveTo: time.Now().Add(time.Hour), Reason: "explicit"}
 	if _, e := s.Publish(context.Background(), publisher(), 0, []policy.Rule{send}, "cross"); e != nil {
 		t.Fatal(e)
 	}
