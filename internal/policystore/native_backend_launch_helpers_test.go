@@ -62,9 +62,28 @@ func (m nativeBackendLaunch) environment() []string {
 	values := map[string]string{"HOME": os.Getenv("HOME"), "CI": "true", "FLUTTER_SUPPRESS_ANALYTICS": "true", "PUB_CACHE": os.Getenv("IM_TEST_NATIVE_PUB_CACHE")}
 	if m.native {
 		values["DEVELOPER_DIR"] = "/Applications/Xcode.app/Contents/Developer"
-		for _, k := range []string{"FLUTTER_XCODE_DEVELOPMENT_TEAM", "FLUTTER_XCODE_CODE_SIGN_IDENTITY"} {
-			values[k] = os.Getenv(k)
+		if team := os.Getenv("FLUTTER_XCODE_DEVELOPMENT_TEAM"); team != "" {
+			values["FLUTTER_XCODE_DEVELOPMENT_TEAM"] = team
 		}
+		// The project keeps automatic signing (CODE_SIGN_STYLE=Automatic).
+		// xcodebuild rejects a specific certificate name combined with
+		// automatic signing; the special "Apple Development" value signs with
+		// the selected team's development certificate instead.
+		if os.Getenv("FLUTTER_XCODE_CODE_SIGN_IDENTITY") != "" {
+			values["FLUTTER_XCODE_CODE_SIGN_IDENTITY"] = "Apple Development"
+		}
+		// Local self-sign route: no Apple-issued development team or
+		// provisioning profiles exist in this acceptance environment.
+		// Xcode 27 requires a provisioning profile for every macOS app
+		// built with signing enabled (automatic or manual, sandboxed or
+		// not), so signing cannot succeed at all here. Flutter forwards
+		// FLUTTER_XCODE_* variables to xcodebuild as command-line build
+		// setting overrides, which take precedence over every target
+		// (app and Swift package plugins). Disabling code signing lets
+		// the ephemeral test build complete; a locally built app runs
+		// without Gatekeeper assessment, so the native UI behavior
+		// under test is unchanged.
+		values["FLUTTER_XCODE_CODE_SIGNING_ALLOWED"] = "NO"
 	}
 	return processChildEnv(values)
 }
@@ -156,7 +175,10 @@ func (m nativeBackendLaunch) stageBundledFixture(t *testing.T, client string, in
 		t.Fatal(err)
 	}
 	text := string(source)
-	if strings.Count(text, "flutter:\n") != 1 || strings.Contains(text, "  assets:") {
+	// The bundled fixture must be declared exactly once. Anchor on the
+	// column-0 top-level flutter section: dependency entries such as
+	// "  flutter:\n    sdk: flutter" are not valid injection points.
+	if strings.Contains(text, "  assets:") || !hasTopLevelFlutterSection(text) {
 		t.Fatal("native test asset declaration is ambiguous")
 	}
 	payload := map[string]any{}
@@ -175,8 +197,21 @@ func (m nativeBackendLaunch) stageBundledFixture(t *testing.T, client string, in
 	if err = os.WriteFile(filepath.Join(assets, "owned_backend.json"), b, 0600); err != nil {
 		t.Fatal(err)
 	}
-	text = strings.Replace(text, "flutter:\n", "flutter:\n  assets:\n    - assets/owned_backend.json\n", 1)
+	text = injectTopLevelAssets(text)
 	if err = os.WriteFile(pubspec, []byte(text), 0600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func hasTopLevelFlutterSection(text string) bool {
+	return strings.HasPrefix(text, "flutter:\n") || strings.Contains(text, "\nflutter:\n")
+}
+
+func injectTopLevelAssets(text string) string {
+	anchor := "flutter:\n"
+	if !strings.HasPrefix(text, anchor) {
+		anchor = "\nflutter:\n"
+	}
+	idx := strings.Index(text, anchor)
+	return text[:idx+len(anchor)] + "  assets:\n    - assets/owned_backend.json\n" + text[idx+len(anchor):]
 }
