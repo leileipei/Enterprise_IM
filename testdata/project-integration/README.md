@@ -43,3 +43,7 @@ python3 scripts/test-project-integration.py --source-commit <40位已提交SHA> 
 
 
 Node在预检前冻结为本轮自有副本，复制前后源及副本摘要须一致，再进行精确版本校验；运行期间统一使用输出`tools/node`的0500副本。原共享运行时不修改。该非秘密二进制与mc作为证据保留，私有服务、凭据和缓存照常清理，交付时继续核对固定副本摘要。版本号相同而二进制不同不能当作同一工具验收。
+
+## 2026-11-27 本机工具复验与整轮复验基线
+
+P4-32 整轮复验前对本机固定工具做了重新核验：宿主 Node 运行时已漂移至 `24.22.3`，本机 Chrome 自动更新至 `158.0.8127.37`，两者均在 `versions.lock` 重新固定；Go、qpdf、ClamAV、Playwright、mc 及四个 Docker 镜像摘要与原锁一致，未变更。版本精确校验继续执行，不能自动接受后续漂移。2026-10-08 及此前的报告仍对应原固定版本与旧源码，不复用为新基线。签名库种子 `/private/tmp/enterprise-im-p4-26-runtime/definitions-refresh` 已随系统清理移除；本轮按原流程复制后验证，不足时仅在本轮目录执行 freshclam，系统配置不修改。
