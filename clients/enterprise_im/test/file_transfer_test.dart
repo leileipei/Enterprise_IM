@@ -360,6 +360,64 @@ void main() {
     expect(await owner.current!.store.pendingUpload(), isNull);
   });
   test(
+    'reservation waits for the page guard to return after a picker round-trip',
+    () async {
+      final owner = await nav.owner(
+        (r, _) async => oidc.response(status('allocated')),
+      );
+      addTearDown(owner.logout);
+      final (roles, ctx) = await sending.admission(owner);
+      addTearDown(roles.close);
+      final sender = await sending.controller(roles, ctx);
+      var active = false;
+      final wire = UploadWire();
+      final transfer = FileTransfer(roles, sender, wire: wire, guard: () => active);
+      addTearDown(transfer.close);
+      Timer(const Duration(milliseconds: 120), () => active = true);
+      await transfer.reserveAndUpload(ctx, selection());
+      expect(wire.uploads, 1);
+      expect(transfer.current!.state, 'uploaded');
+    },
+  );
+  test('a closed transfer fails fast while the guard wait is still pending',
+      () async {
+    final owner = await nav.owner(
+      (r, _) async => oidc.response(status('allocated')),
+    );
+    addTearDown(owner.logout);
+    final (roles, ctx) = await sending.admission(owner);
+    addTearDown(roles.close);
+    final sender = await sending.controller(roles, ctx);
+    final transfer = FileTransfer(roles, sender, wire: UploadWire(), guard: () => false);
+    final stopWatch = Stopwatch()..start();
+    final reservation = transfer.reserveAndUpload(ctx, selection());
+    final rejected = expectLater(reservation, throwsA(isA<ApiFailure>()));
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    await transfer.close();
+    await rejected;
+    expect(stopWatch.elapsed, lessThan(const Duration(seconds: 3)));
+  });
+  test('restore fails fast instead of waiting while the transfer is closed',
+      () async {
+    final owner = await nav.owner(
+      (r, _) async => oidc.response(status('allocated')),
+    );
+    addTearDown(owner.logout);
+    final (roles, ctx) = await sending.admission(owner);
+    addTearDown(roles.close);
+    final sender = await sending.controller(roles, ctx);
+    final transfer =
+        FileTransfer(roles, sender, wire: UploadWire(), guard: () => false);
+    final stopWatch = Stopwatch()..start();
+    final rejected = expectLater(transfer.restore(ctx),
+        throwsA(isA<ApiFailure>()));
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    await transfer.close();
+    await rejected;
+    expect(stopWatch.elapsed, lessThan(const Duration(seconds: 3)));
+  });
+
+  test(
     'closing transfer rejects late upload success and preserves original record',
     () async {
       final entered = Completer<void>(), late = Completer<ApiResponse>();
