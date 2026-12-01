@@ -130,10 +130,12 @@ func (b *Broker) exchange(ctx context.Context, platform PlatformConfig, form url
 		return Tokens{}, ErrUnavailable
 	}
 	if response.StatusCode != http.StatusOK {
-		var failure struct {
-			Error string `json:"error"`
-		}
-		if (response.StatusCode == 400 || response.StatusCode == 401) && json.Unmarshal(raw, &failure) == nil && failure.Error == "invalid_grant" {
+		// An upstream 4xx (except 429) means the token endpoint rejected the
+		// grant or the request: the credential is unusable and the client must
+		// reauthenticate. Only transport failures, provider outages (5xx),
+		// rate limits and timeouts remain auth-unavailable. Real IdPs do not
+		// all report a dead refresh token as exactly {"error":"invalid_grant"}.
+		if response.StatusCode >= http.StatusBadRequest && response.StatusCode < http.StatusInternalServerError && response.StatusCode != http.StatusTooManyRequests {
 			return Tokens{}, ErrInvalidGrant
 		}
 		return Tokens{}, ErrUnavailable
