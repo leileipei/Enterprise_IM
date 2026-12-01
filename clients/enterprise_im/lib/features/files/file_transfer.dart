@@ -97,6 +97,23 @@ final class FileTransfer {
       throw const ApiFailure('cancelled');
   }
 
+  // The file picker takes the app to the background; while it is open the
+  // conversation view deactivates and resets its synced state, dropping the
+  // guard. When the picker returns, wait for the view to resync instead of
+  // failing the reservation the user just chose.
+  Future<void> _awaitGuard() async {
+    if (_active) return;
+    final deadline = DateTime.now().add(const Duration(seconds: 8));
+    while (!_active && DateTime.now().isBefore(deadline)) {
+      if (_closed ||
+          _admission == null ||
+          !identical(memberships.current, _admission))
+        throw const ApiFailure('cancelled');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    if (!_active) throw const ApiFailure('cancelled');
+  }
+
   Future<Map<String, Object?>> _json(
     String method,
     String path, {
@@ -144,6 +161,7 @@ final class FileTransfer {
       throw const ApiFailure('invalid_context');
     _admission = ready;
     _context = ctx;
+    await _awaitGuard();
     final epoch = ++_epoch;
     final record = await ready.client.store.pendingUpload();
     _check(epoch);
@@ -176,6 +194,7 @@ final class FileTransfer {
     _context = ctx;
     _status = null;
     _changed();
+    await _awaitGuard();
     Uint8List? snapshot;
     try {
       if (file.size < 1 || file.size > 25 * 1024 * 1024)
