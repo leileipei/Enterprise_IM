@@ -129,6 +129,65 @@ func TestNativeOAuthRefreshRotationAndInvalidGrant(t *testing.T) {
 	}
 }
 
+func TestNativeOAuthUpstreamClientErrorsMapToInvalidGrant(t *testing.T) {
+	endpoint := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.FormValue("refresh_token") {
+		case "invalid_request":
+			w.WriteHeader(400)
+			_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"PRIVATE_PROVIDER_DETAIL"}`))
+		case "invalid_client":
+			w.WriteHeader(401)
+			_, _ = w.Write([]byte(`{"error":"invalid_client","error_description":"PRIVATE_PROVIDER_DETAIL"}`))
+		case "forbidden":
+			w.WriteHeader(403)
+			_, _ = w.Write([]byte(`{"error":"access_denied"}`))
+		case "rate_limited":
+			w.WriteHeader(429)
+			_, _ = w.Write([]byte(`{"error":"slow_down"}`))
+		case "provider_down":
+			w.WriteHeader(500)
+			_, _ = w.Write([]byte(`{"error":"server_error"}`))
+		default:
+			_, _ = w.Write([]byte(`{"access_token":"new-access","token_type":"Bearer","refresh_token":"rotated"}`))
+		}
+	}))
+	defer endpoint.Close()
+	broker, err := NewBroker(nativeConfigForTest(endpoint.URL+"/token"), func(context.Context, string, string, string, string, bool) (time.Time, error) {
+		return time.Now().Add(time.Minute), nil
+	}, endpoint.Client(), func(context.Context, string) (time.Duration, error) { return 0, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		token string
+		want  error
+	}{
+		{"invalid_request", ErrInvalidGrant},
+		{"invalid_client", ErrInvalidGrant},
+		{"forbidden", ErrInvalidGrant},
+		{"rate_limited", ErrUnavailable},
+		{"provider_down", ErrUnavailable},
+		{"ok", nil},
+	} {
+		t.Run(tc.token, func(t *testing.T) {
+			tokens, err := broker.Refresh(context.Background(), RefreshRequest{Platform: "macos", RefreshToken: tc.token})
+			if tc.want == nil {
+				if err != nil || tokens.RefreshToken != "rotated" {
+					t.Fatal("valid refresh failed", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatal(err)
+			}
+			if tc.want == ErrInvalidGrant && strings.Contains(err.Error(), "PRIVATE_PROVIDER_DETAIL") {
+				t.Fatal("provider detail leaked")
+			}
+		})
+	}
+}
+
 func TestNativeOAuthTimeoutAndSensitiveLogRedaction(t *testing.T) {
 	var redirected atomic.Int32
 	destination := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { redirected.Add(1); w.WriteHeader(200) }))
