@@ -2,8 +2,12 @@ package com.enterpriseim.client
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -11,14 +15,49 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {
+    companion object {
+        // One engine per process. When the system restarts this activity at the
+        // top of the IM task (e.g. the OAuth deep link arriving while a
+        // webview-based browser activity is above it) the Dart isolate must
+        // survive: the pending login flow and any in-flight export live there.
+        @Volatile private var engine: FlutterEngine? = null
+        @Volatile var current: MainActivity? = null
+        private var engineRegistered = false
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val owner = UUID.randomUUID().toString()
+        private var choosing: Choice? = null
+        private data class Choice(val reply: MethodChannel.Result, val name: String, val recovery: ExportLedger.Reauthorization? = null)
+
+        // Export teardown is deferred so a recreated instance created after this
+        // one's onDestroy can take over the flow before anything is torn down.
+        private fun scheduleExportTeardown(source: MainActivity) {
+            mainHandler.postDelayed({
+                if (current === source) {
+                    choosing?.reply?.error("export_cancelled", "Activity closed", null)
+                    choosing = null
+                    current = null
+                    val manager = ExportManager.get(source.applicationContext)
+                    manager.worker.execute { manager.destroy(owner) }
+                }
+            }, 2000)
+        }
+    }
     private val exportRequest = 6102
-    private val owner = UUID.randomUUID().toString()
-    private data class Choice(val reply: MethodChannel.Result, val name: String, val recovery: ExportLedger.Reauthorization? = null)
-    private var choosing: Choice? = null
     private var recoveryPrompt: AlertDialog? = null
-    private var closed = false
     private val recoveryOwnerOpen = AtomicBoolean(true)
     private val exports by lazy { ExportManager.get(applicationContext) }
+
+    // The activity instance may be recreated while the engine lives on; only
+    // the newest instance is the live UI.
+    private val closed: Boolean get() = current !== this
+
+    override fun provideFlutterEngine(context: Context): FlutterEngine {
+        return engine ?: synchronized(FlutterEngine::class.java) {
+            engine ?: FlutterEngine(this).also { engine = it }
+        }
+    }
+
+    override fun shouldDestroyEngineWithHost(): Boolean = false
 
     private fun error(result: MethodChannel.Result, failure: Exception) {
         if (failure is ExportManager.CleanupException) {
@@ -58,25 +97,41 @@ class MainActivity : FlutterActivity() {
             .setOnCancelListener { cancelChoice(choice) }
             .show()
     }
+    // Worker-thread callback entry: run on the newest instance's UI thread; if
+    // the app is closing (no live instance) cancel instead of touching UI.
+    private fun onLive(block: MainActivity.() -> Unit) {
+        val live = current
+        if (live == null) {
+            exports.worker.execute { exports.cancel(owner) }
+            return
+        }
+        live.runOnUiThread { if (current === live) live.block() }
+    }
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        current = this
+        val recovery = choosing
+        if (recovery?.recovery != null) requestRecovery(recovery)
+    }
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
-        exports.worker.execute { exports.reconcileStartup() }
-        MethodChannel(engine.dartExecutor.binaryMessenger, "enterprise_im/file_export").setMethodCallHandler { call, result ->
-            if (call.method == "beginExport") {
-                val name = call.argument<String>("name") ?: ""
-                if (name.isBlank() || name != name.trim() || name.toByteArray(Charsets.UTF_8).size > 255 || name == "." || name == ".." || name.any { it.isISOControl() || it in "/\\:" }) {
-                    result.error("invalid_filename", "Invalid filename", null)
-                } else if (choosing != null || closed) {
-                    result.error("export_busy", "Another export is active", null)
-                } else {
-                    choosing = Choice(result, name)
-                    exports.worker.execute {
-                        try {
-                            exports.reserve(owner)
-                            runOnUiThread { if (!closed) choosing?.let { requestDirectory(it) } else exports.worker.execute { exports.cancel(owner) } }
-                        } catch (failure: Exception) {
-                            runOnUiThread {
-                                if (!closed) {
+        if (!engineRegistered) {
+            engineRegistered = true
+            MethodChannel(engine.dartExecutor.binaryMessenger, "enterprise_im/file_export").setMethodCallHandler { call, result ->
+                if (call.method == "beginExport") {
+                    val name = call.argument<String>("name") ?: ""
+                    if (name.isBlank() || name != name.trim() || name.toByteArray(Charsets.UTF_8).size > 255 || name == "." || name == ".." || name.any { it.isISOControl() || it in "/\\:" }) {
+                        result.error("invalid_filename", "Invalid filename", null)
+                    } else if (choosing != null) {
+                        result.error("export_busy", "Another export is active", null)
+                    } else {
+                        choosing = Choice(result, name)
+                        exports.worker.execute {
+                            try {
+                                exports.reserve(owner)
+                                onLive { choosing?.let { requestDirectory(it) } ?: exports.worker.execute { exports.cancel(owner) } }
+                            } catch (failure: Exception) {
+                                onLive {
                                     if (failure is ExportManager.ReauthorizationException) {
                                         val recovery = Choice(result, name, failure.request)
                                         choosing = recovery
@@ -86,21 +141,22 @@ class MainActivity : FlutterActivity() {
                             }
                         }
                     }
-                }
-            } else if (call.method in listOf("writeExport", "finishExport", "abortExport")) {
-                exports.worker.execute {
-                    try {
-                        val ticket = call.argument<String>("ticket") ?: ""
-                        when (call.method) {
-                            "writeExport" -> exports.write(owner, ticket, call.argument<ByteArray>("bytes") ?: throw IllegalArgumentException())
-                            "finishExport" -> exports.finish(owner, ticket)
-                            "abortExport" -> exports.abort(owner, ticket)
-                        }
-                        result.success(null)
-                    } catch (failure: Exception) { error(result, failure) }
-                }
-            } else result.notImplemented()
+                } else if (call.method in listOf("writeExport", "finishExport", "abortExport")) {
+                    exports.worker.execute {
+                        try {
+                            val ticket = call.argument<String>("ticket") ?: ""
+                            when (call.method) {
+                                "writeExport" -> exports.write(owner, ticket, call.argument<ByteArray>("bytes") ?: throw IllegalArgumentException())
+                                "finishExport" -> exports.finish(owner, ticket)
+                                "abortExport" -> exports.abort(owner, ticket)
+                            }
+                            result.success(null)
+                        } catch (failure: Exception) { error(result, failure) }
+                    }
+                } else result.notImplemented()
+            }
         }
+        exports.worker.execute { exports.reconcileStartup() }
     }
     @Deprecated("Deprecated in Android API")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -119,16 +175,13 @@ class MainActivity : FlutterActivity() {
             exports.worker.execute {
                 try {
                     exports.reauthorizeAndReserve(owner, choice.recovery, uri, data.flags, recoveryOwnerOpen::get)
-                    runOnUiThread {
-                        if (closed) exports.worker.execute { exports.cancel(owner) }
-                        else {
-                            val next = Choice(reply, choice.name)
-                            choosing = next
-                            requestDirectory(next)
-                        }
+                    onLive {
+                        val next = Choice(reply, choice.name)
+                        choosing = next
+                        requestDirectory(next)
                     }
                 } catch (failure: Exception) {
-                    runOnUiThread { if (!closed && choosing === choice) { choosing = null; error(reply, failure) } }
+                    onLive { if (choosing === choice) { choosing = null; error(reply, failure) } }
                 }
             }
             return
@@ -142,13 +195,12 @@ class MainActivity : FlutterActivity() {
         }
     }
     override fun onDestroy() {
+        // A recreated instance takes over the engine and the export flow; only
+        // teardown with no successor cancels the export.
+        if (current === this) scheduleExportTeardown(this)
         recoveryOwnerOpen.set(false)
-        closed = true
         recoveryPrompt?.dismiss()
         recoveryPrompt = null
-        choosing?.reply?.error("export_cancelled", "Activity closed", null)
-        choosing = null
-        exports.worker.execute { exports.destroy(owner) }
         super.onDestroy()
     }
 }
