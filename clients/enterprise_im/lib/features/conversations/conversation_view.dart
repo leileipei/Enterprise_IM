@@ -281,9 +281,18 @@ final class ConversationView extends ChangeNotifier {
     final epoch = _epoch;
     _expiry = Timer(earliest, () {
       if (!_active || epoch != _epoch) return;
+      final retained = _results.length;
       _prune();
       _armExpiry();
       notifyListeners();
+      // Expired body leases in a still-active view are reauthorized
+      // transparently through the same path as a manual refresh. The body
+      // stays redacted until a fresh server-granted page arrives; a failed
+      // renewal remains fail-closed and the coordinator's retry policy owns
+      // the next attempt.
+      if (_results.length < retained && _active) {
+        unawaited(refresh().then((_) {}, onError: (Object _) {}));
+      }
     });
   }
 

@@ -103,20 +103,29 @@ void main() {
         );
         addTearDown(view.close);
         final expired = Completer<void>();
+        final renewed = Completer<void>();
         view.addListener(() {
-          if (view.messages.isNotEmpty &&
-              view.messages.single.redacted &&
-              !expired.isCompleted) {
-            expired.complete();
+          final redacted =
+              view.messages.isNotEmpty && view.messages.single.redacted;
+          if (redacted && !expired.isCompleted) expired.complete();
+          if (!redacted &&
+              expired.isCompleted &&
+              view.messages.single.text == '真实授权正文' &&
+              !renewed.isCompleted) {
+            renewed.complete();
           }
         });
         await view.select(context, ConversationSummary.fromJson(nav.direct()));
         expect(view.messages.single.text, '真实授权正文');
         await expired.future.timeout(const Duration(seconds: 4));
         expect(view.messages.single.redacted, isTrue);
+        // The expired lease is reauthorized automatically (incremental
+        // page, then full history replay) before any manual refresh.
+        await renewed.future.timeout(const Duration(seconds: 4));
+        expect(afters, ['0', '1', '0']);
         revoke = denied;
         await view.refresh();
-        expect(afters, ['0', '1', '0']);
+        expect(afters, ['0', '1', '0', '1', '0']);
         expect(view.messages.single.redacted, denied);
         expect(view.messages.single.text, denied ? isNull : '真实授权正文');
         expect(
@@ -496,13 +505,18 @@ void main() {
     );
   }
   test(
-    'view withdraws ordinary cached body at its deadline without another poll',
+    'view withdraws cached body at its deadline then reauthorizes transparently',
     () async {
+      var fullPages = 0;
       final owner = await nav.owner((r, _) async {
         if (r.uri.path.endsWith('/tickets'))
           throw const ApiFailure('unavailable');
-        if (r.uri.path.endsWith('/sync'))
-          return oidc.response(page(cacheSeconds: 1));
+        if (r.uri.path.endsWith('/sync')) {
+          final after = r.uri.queryParameters['after_seq']!;
+          if (after == '1') return oidc.response(page(empty: true));
+          fullPages += 1;
+          return oidc.response(page(cacheSeconds: fullPages == 1 ? 1 : 300));
+        }
         if (r.uri.path.endsWith('/delivered'))
           return oidc.response(disk.state());
         return metadata(r);
@@ -519,16 +533,26 @@ void main() {
         connector: OfflineSocket(),
       );
       addTearDown(view.close);
-      var withdrawn = false;
+      var withdrawn = false, restored = false;
       view.addListener(() {
         if (view.messages.isNotEmpty && view.messages.every((m) => m.redacted))
           withdrawn = true;
+        if (withdrawn &&
+            view.messages.isNotEmpty &&
+            view.messages.single.text == '真实授权正文') {
+          restored = true;
+        }
       });
       await view.select(context, ConversationSummary.fromJson(nav.direct()));
       expect(view.messages.single.text, '真实授权正文');
       await Future<void>.delayed(const Duration(milliseconds: 1200));
-      expect(view.messages.single.redacted, isTrue);
+      // The local timer withdraws the body exactly at the deadline, then the
+      // view reauthorizes through a fresh full-page grant: no manual refresh,
+      // no waiting for the ordinary poll.
       expect(withdrawn, isTrue);
+      expect(restored, isTrue);
+      expect(view.messages.single.text, '真实授权正文');
+      expect(fullPages, 2);
     },
   );
   test(
