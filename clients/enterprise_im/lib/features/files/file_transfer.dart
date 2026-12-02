@@ -138,6 +138,19 @@ final class FileTransfer {
     }
   }
 
+  // Read-only status query. A transient transport failure (request sent
+  // but no response within the client budget) can outlive a read the
+  // server already completed; one retry on a fresh request recovers the
+  // idempotent GET instead of surfacing a spurious failure.
+  Future<Map<String, Object?>> _statusQuery(String fileId) async {
+    try {
+      return await _json('GET', '/api/v1/files/$fileId');
+    } on ApiFailure catch (e) {
+      if (e.code != 'timeout' && e.code != 'unavailable') rethrow;
+      return await _json('GET', '/api/v1/files/$fileId');
+    }
+  }
+
   void _accept(FileStatus next, PendingUpload record) {
     if (next.conversationId != record.conversationId ||
         next.name != record.name ||
@@ -313,15 +326,11 @@ final class FileTransfer {
     if (_busy) throw const ApiFailure('context_in_progress');
     final record = _record;
     if (record?.fileId == null) throw const ApiFailure('upload_unconfirmed');
+    final fileId = record!.fileId!;
     _busy = true;
     _changed();
     try {
-      _accept(
-        FileStatus.fromJson(
-          await _json('GET', '/api/v1/files/${record!.fileId}'),
-        ),
-        record,
-      );
+      _accept(FileStatus.fromJson(await _statusQuery(fileId)), record);
     } finally {
       if (epoch == _epoch) {
         _busy = false;
@@ -361,7 +370,7 @@ final class FileTransfer {
   Future<void> pollForBinding() async {
     final record = _record!;
     _accept(
-      FileStatus.fromJson(await _json('GET', '/api/v1/files/${record.fileId}')),
+      FileStatus.fromJson(await _statusQuery(record.fileId!)),
       record,
     );
   }

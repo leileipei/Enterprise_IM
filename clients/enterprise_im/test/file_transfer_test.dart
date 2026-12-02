@@ -418,6 +418,76 @@ void main() {
   });
 
   test(
+    'read-only status query retries once after a transient transport failure',
+    () async {
+      for (final code in ['timeout', 'unavailable']) {
+        var state = 'allocated', polls = 0;
+        final owner = await nav.owner((r, _) async {
+          if (r.uri.path == '/api/v1/files/$fileID') {
+            polls++;
+            if (polls == 1) throw ApiFailure(code);
+            return oidc.response(status('ready'));
+          }
+          return oidc.response(status(state));
+        });
+        addTearDown(owner.logout);
+        final (roles, ctx) = await sending.admission(owner);
+        addTearDown(roles.close);
+        final sender = await sending.controller(roles, ctx);
+        final transfer = FileTransfer(roles, sender, wire: UploadWire());
+        addTearDown(transfer.close);
+        await transfer.reserveAndUpload(ctx, selection());
+        await transfer.poll();
+        expect(polls, 2);
+        expect(transfer.current!.state, 'ready');
+      }
+    },
+  );
+  test(
+    'status query retries transient failures but surfaces real status errors',
+    () async {
+      var state = 'allocated', polls = 0, transient = false, realError = false;
+      final owner = await nav.owner((r, _) async {
+        if (r.uri.path.endsWith('/messages'))
+          return oidc.response(sending.ack());
+        if (r.uri.path == '/api/v1/files/$fileID') {
+          polls++;
+          if (realError)
+            throw const ApiFailure('file_not_available');
+          if (transient) {
+            transient = false;
+            throw const ApiFailure('unavailable');
+          }
+          return oidc.response(status('ready'));
+        }
+        return oidc.response(status(state));
+      });
+      addTearDown(owner.logout);
+      final (roles, ctx) = await sending.admission(owner);
+      addTearDown(roles.close);
+      final sender = await sending.controller(roles, ctx);
+      final transfer = FileTransfer(roles, sender, wire: UploadWire());
+      addTearDown(transfer.close);
+      await transfer.reserveAndUpload(ctx, selection());
+      state = 'ready';
+      realError = true;
+      await expectLater(
+        transfer.poll(),
+        throwsA(isA<ApiFailure>()),
+      );
+      expect(polls, 1);
+      realError = false;
+      transient = true;
+      await transfer.poll();
+      expect(polls, 3);
+      expect(transfer.current!.state, 'ready');
+      await transfer.poll();
+      await transfer.bindToMessage('原说明');
+      expect(polls, 5);
+      expect(await owner.current!.store.pendingUpload(), isNull);
+    },
+  );
+  test(
     'closing transfer rejects late upload success and preserves original record',
     () async {
       final entered = Completer<void>(), late = Completer<ApiResponse>();

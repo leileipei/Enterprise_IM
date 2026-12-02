@@ -26,6 +26,7 @@ class FileUploadPanel extends StatefulWidget {
 }
 
 class _FileUploadPanelState extends State<FileUploadPanel> {
+  static const String _pollFailedNotice = '状态查询未确认，请重试查询。';
   final _caption = TextEditingController();
   bool _busy = false, _restored = false;
   String? _notice;
@@ -50,7 +51,8 @@ class _FileUploadPanelState extends State<FileUploadPanel> {
     }
   }
 
-  Future<void> _run(Future<void> Function() work) async {
+  Future<void> _run(Future<void> Function() work,
+      {String? failedNotice}) async {
     if (_busy) return;
     setState(() => _busy = true);
     try {
@@ -62,7 +64,9 @@ class _FileUploadPanelState extends State<FileUploadPanel> {
           'file_not_ready' => '文件尚未通过扫描。',
           'file_too_large' => '附件须大于0且不超过25MiB。',
           'file_type_not_allowed' => '仅支持PDF、PNG、JPEG、TXT。',
-          _ => '文件操作未确认，请重试原操作或明确放弃。',
+          // A failed status query leaves the file operation itself
+          // confirmed; do not offer to abandon it.
+          _ => failedNotice ?? '文件操作未确认，请重试原操作或明确放弃。',
         };
     } finally {
       await widget.onChanged();
@@ -162,7 +166,15 @@ class _FileUploadPanelState extends State<FileUploadPanel> {
                 TextButton(
                   onPressed: _busy || !widget.enabled
                       ? null
-                      : () => _run(widget.transfer.poll),
+                      : () => _run(
+                          () async {
+                            await widget.transfer.poll();
+                            // A confirmed query supersedes a stale
+                            // query-failure notice from an earlier attempt.
+                            if (_notice == _pollFailedNotice) _notice = null;
+                          },
+                          failedNotice: _pollFailedNotice,
+                        ),
                   child: const Text('查询扫描状态'),
                 ),
                 FilledButton(
