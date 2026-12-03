@@ -122,20 +122,37 @@ public final class ExportManager {
     }
     public void write(String owner, String ticket, byte[] bytes) throws Exception {
         Active value = require(owner, ticket);
-        try { value.session.write(bytes); } catch (Exception error) { abort(owner, ticket); throw error; }
+        try { value.session.write(bytes); }
+        catch (Exception error) {
+            android.util.Log.e("EnterpriseIM", "export_fail stage=write error=" + error.getClass().getSimpleName());
+            abort(owner, ticket); throw error;
+        }
     }
     public void finish(String owner, String ticket) throws Exception {
         Active value = require(owner, ticket);
         try { value.session.finish(); ledger.commit(ticket); }
-        catch (Exception error) { abort(owner, ticket); throw error; }
+        catch (Exception error) {
+            String stage = error instanceof ExportSession.StageFailure
+                ? ((ExportSession.StageFailure) error).stage : "finish";
+            android.util.Log.e("EnterpriseIM", "export_fail stage=" + stage + " error=" + error.getClass().getSimpleName());
+            abort(owner, ticket); throw error;
+        }
         active = null;
+        android.util.Log.i("EnterpriseIM", "export_finish stage=commit result=ok");
         // A release failure retains COMMITTED; retry cannot delete the completed file.
         try { recover(); } catch (CleanupException error) { android.util.Log.e("EnterpriseIM", "Export URI release pending"); }
     }
     public void abort(String owner, String ticket) throws Exception {
         if (active == null || !active.owner.equals(owner) || !active.ticket.equals(ticket)) return;
         active.cleanupPending = true;
-        active.session.abort(); active = null;
+        try { active.session.abort(); }
+        catch (Exception error) {
+            // A failed abort already erased RAM; retaining active matches destroy().
+            android.util.Log.e("EnterpriseIM", "export_abort stage=delete result=failed error=" + error.getClass().getSimpleName());
+            throw error;
+        }
+        android.util.Log.i("EnterpriseIM", "export_abort stage=delete result=ok");
+        active = null;
     }
     public void destroy(String owner) {
         cancel(owner);

@@ -1,5 +1,6 @@
 package com.enterpriseim.client;
 
+import android.util.Log;
 import java.io.IOException;
 import java.io.OutputStream;
 
@@ -7,6 +8,21 @@ import java.io.OutputStream;
 public final class ExportSession {
     public interface OpenOutput { OutputStream open() throws Exception; }
     public interface DeleteDocument { boolean delete() throws Exception; }
+    /** Failure at a classified stage; stage and attempt count stay machine-readable. */
+    public static final class StageFailure extends IOException {
+        public final String stage;
+        public final int attempts;
+        StageFailure(String stage, int attempts, Exception cause) {
+            super(cause == null ? "Export stage failed" : "Export stage failed: " + cause, cause);
+            this.stage = stage; this.attempts = attempts;
+        }
+    }
+    private static final int MAX_FINISH_ATTEMPTS = 3;
+    private static final long RETRY_DELAY_MS = 500L;
+    private static void logAttempt(String stage, int attempt, int max, Exception error) {
+        Log.w("EnterpriseIM", "export_fail stage=" + stage + " attempt=" + attempt + "/" + max
+            + " error=" + error.getClass().getSimpleName() + " message=" + error.getMessage());
+    }
     private static final class Buffer {
         // Fixed blocks avoid a second full payload allocation when the buffer grows.
         private final byte[][] blocks = new byte[800][];
@@ -50,15 +66,59 @@ public final class ExportSession {
     public void finish() throws Exception {
         if (terminal || buffer.size() == 0) throw new IOException("Invalid export finish");
         terminal = true;
-        try (OutputStream stream = output.open()) {
-            if (stream == null) throw new IOException("Cannot open export destination");
-            buffer.writeTo(stream);
-            stream.flush();
+        // The final copy is the only provider IPC of a finished transfer; the
+        // destination is a freshly allocated document and the buffer replays
+        // identically, so a failed attempt is retried against the same document.
+        StageFailure last = null;
+        try {
+            for (int attempt = 1; attempt <= MAX_FINISH_ATTEMPTS; attempt++) {
+                try {
+                    finishOnce();
+                    return;
+                } catch (StageFailure failure) {
+                    last = failure;
+                    logAttempt(failure.stage, attempt, MAX_FINISH_ATTEMPTS, failure);
+                    if (attempt < MAX_FINISH_ATTEMPTS) sleepUntilRetry(attempt);
+                }
+            }
+            throw new StageFailure(last.stage, MAX_FINISH_ATTEMPTS, last);
         } finally { buffer.erase(); }
+    }
+    private void finishOnce() throws Exception {
+        String stage = "finish.open";
+        try {
+            OutputStream stream = output.open();
+            if (stream == null) throw new IOException("Cannot open export destination");
+            try {
+                stage = "finish.write";
+                buffer.writeTo(stream);
+                stage = "finish.flush";
+                stream.flush();
+            } finally {
+                stage = "finish.close";
+                try { stream.close(); }
+                catch (Exception error) { throw new StageFailure(stage, 1, error); }
+            }
+        } catch (Exception error) {
+            if (error instanceof StageFailure) throw error;
+            throw new StageFailure(stage, 1, error);
+        }
+    }
+    private static void sleepUntilRetry(int attempt) {
+        try { Thread.sleep(RETRY_DELAY_MS); }
+        catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new StageFailure("finish.retry", attempt, interrupted);
+        }
     }
     public void abort() throws Exception {
         terminal = true;
         buffer.erase();
-        if (!delete.delete()) throw new IOException("Export destination cleanup failed");
+        try {
+            if (!delete.delete()) throw new IOException("Export destination cleanup failed");
+        } catch (Exception error) {
+            logAttempt("abort.delete", 1, 1, error);
+            throw error;
+        }
     }
 }
