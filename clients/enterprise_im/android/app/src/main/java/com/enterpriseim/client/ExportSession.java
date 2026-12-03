@@ -104,7 +104,7 @@ public final class ExportSession {
             throw new StageFailure(stage, 1, error);
         }
     }
-    private static void sleepUntilRetry(int attempt) {
+    private static void sleepUntilRetry(int attempt) throws StageFailure {
         try { Thread.sleep(RETRY_DELAY_MS); }
         catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
