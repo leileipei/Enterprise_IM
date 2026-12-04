@@ -14,15 +14,18 @@ import 'message_send_test.dart' as sending;
 import 'membership_admission_test.dart' as fixture;
 import 'file_transfer_test.dart' show fileID;
 
-MessageDTO message() => MessageDTO.fromJson({
+MessageDTO message({
+  String contentExpiresAt = '2027-10-09T00:00:00Z',
+  String cacheUntil = '2027-10-09T00:00:00Z',
+}) => MessageDTO.fromJson({
   'seq': '1',
   'message_id': 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
   'sender_user_id': 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
   'message_type': 'file',
   'caption': '说明',
   'server_time': '2026-10-09T00:00:00Z',
-  'content_expires_at': '2027-10-09T00:00:00Z',
-  'cache_until': '2027-10-09T00:00:00Z',
+  'content_expires_at': contentExpiresAt,
+  'cache_until': cacheUntil,
   'attachment': {
     'file_id': fileID,
     'available': true,
@@ -380,6 +383,45 @@ void main() {
     },
   );
 
+  test(
+    'export keeps reauthorizing while the destination chooser backgrounded the page',
+    () async {
+      final entered = Completer<void>(), release = Completer<void>();
+      final owner = await nav.owner(
+        (r, _) async => oidc.response(capabilities()),
+      );
+      addTearDown(owner.logout);
+      final (roles, ctx) = await sending.admission(owner);
+      addTearDown(roles.close);
+      final sink = ExportSink()
+        ..beforeCopy = () async {
+          entered.complete();
+          await release.future;
+        };
+      final download = FileDownload(
+        roles,
+        wire: DownloadWire((c) async => response(Stream.value([97, 98, 99]))),
+        exporter: sink,
+      );
+      addTearDown(download.close);
+      final artifact = await download.downloadAuthorized(
+        ctx,
+        message(),
+        authorizationRemaining: () => const Duration(minutes: 5),
+      );
+      expect(download.exportInProgress, isFalse);
+      final pending = download.exportPrivateFile(ctx, artifact);
+      await entered.future;
+      // The destination-chooser dialog owns the foreground here. The owning
+      // page observes the background phase through this getter and must not
+      // close the transfer before the stream resumes after the choice.
+      expect(download.exportInProgress, isTrue);
+      release.complete();
+      expect(await pending, isTrue);
+      expect(download.exportInProgress, isFalse);
+    },
+  );
+
   test('testInterruptedDownloadErasesTemporaryFile', () async {
     final root = await Directory.systemTemp.createTemp(
       'im-file-download-test-',
@@ -437,7 +479,12 @@ void main() {
     addTearDown(download.close);
     final artifact = await download.downloadAuthorized(
       ctx,
-      message(),
+      // The content grant itself is expired: the server would refuse the
+      // reauthorized GET, so the export must stop before a second download.
+      message(
+        contentExpiresAt: '2026-11-01T00:00:00Z',
+        cacheUntil: '2026-11-01T00:00:00Z',
+      ),
       authorizationRemaining: () => remaining,
     );
     sink.beforeCopy = () async {
