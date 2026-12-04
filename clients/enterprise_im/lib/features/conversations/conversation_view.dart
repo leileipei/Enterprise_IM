@@ -215,22 +215,35 @@ final class ConversationView extends ChangeNotifier {
 
   Future<void> _loadPending(int epoch) async {
     final ready = _admission, context = _context;
+    // P5-09p-PROBE（临时诊断，定位后回滚）
+    // ignore: avoid_print
+    print('P5-09p-PROBE loadPending-entry epoch=$epoch ready=${ready != null} context=${context != null} disposed=$_disposed active=$_active');
     if (ready == null || context == null) return;
-    final rows = await ready.client.store.pendingSends();
-    final upload = await ready.client.store.pendingUpload();
-    if (!_active || epoch != _epoch) return;
-    _upload = upload;
-    if (upload == null && _synced && activity.foreground && !files.busy) {
-      await files.restore(context);
+    try {
+      final rows = await ready.client.store.pendingSends();
+      final upload = await ready.client.store.pendingUpload();
+      // P5-09p-PROBE（临时诊断，定位后回滚）
+      // ignore: avoid_print
+      print('P5-09p-PROBE loadPending-store-ok epoch=$epoch rows=${rows.length} upload=${upload != null}');
       if (!_active || epoch != _epoch) return;
+      _upload = upload;
+      if (upload == null && _synced && activity.foreground && !files.busy) {
+        await files.restore(context);
+        if (!_active || epoch != _epoch) return;
+      }
+      _pending = List.unmodifiable(
+        rows.where(
+          (p) =>
+              p.conversationId == context.conversationId &&
+              p.actingMembershipId == context.actingMembershipId,
+        ),
+      );
+    } catch (e, s) {
+      // P5-09p-PROBE（临时诊断，定位后回滚）
+      // ignore: avoid_print
+      print('P5-09p-PROBE loadPending-store-threw epoch=$epoch err=$e stack=${s.toString().split('\n').take(6).join(' / ')}');
+      rethrow;
     }
-    _pending = List.unmodifiable(
-      rows.where(
-        (p) =>
-            p.conversationId == context.conversationId &&
-            p.actingMembershipId == context.actingMembershipId,
-      ),
-    );
   }
 
   void _received(SyncResult result) {
@@ -525,6 +538,9 @@ final class ConversationView extends ChangeNotifier {
   }
 
   Future<void> close() {
+    // P5-09p-PROBE（临时诊断，定位后回滚）
+    // ignore: avoid_print
+    print('P5-09p-PROBE view-close closing=${_closing != null}');
     if (_closing != null) return _closing!;
     _disposed = true;
     _epoch++;

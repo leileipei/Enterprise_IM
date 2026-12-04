@@ -47,11 +47,17 @@ final class EncryptedStore {
     if (message[1] == true) {
       pending.complete(message[2]);
     } else {
+      // P5-09p-PROBE（临时诊断，定位后回滚）
+      // ignore: avoid_print
+      print('P5-09p-PROBE onReply-error id=${message[0]}');
       pending.completeError(const StoreFailure());
     }
   }
 
   void _onWorkerFailure() {
+    // P5-09p-PROBE（临时诊断，定位后回滚）
+    // ignore: avoid_print
+    print('P5-09p-PROBE worker-failure failed=$_failed waiting=${_waiting.length}');
     _failed = true;
     invalidateReading();
     for (final pending in _waiting.values) {
@@ -196,13 +202,23 @@ final class EncryptedStore {
     Object? payload, {
     bool closing = false,
   }) async {
-    if (_failed || (_closed && !closing)) throw const StoreFailure();
+    if (_failed || (_closed && !closing)) {
+      // P5-09p-PROBE（临时诊断，定位后回滚）
+      // ignore: avoid_print
+      print('P5-09p-PROBE request-pre-refused op=$operation failed=$_failed closed=$_closed closing=$closing');
+      throw const StoreFailure();
+    }
     final id = ++_requestId;
     final reply = Completer<Object?>();
     _waiting[id] = reply;
     _commands.send([id, operation, payload, generation]);
     final result = await reply.future;
-    if (_failed || (_closed && !closing)) throw const StoreFailure();
+    if (_failed || (_closed && !closing)) {
+      // P5-09p-PROBE（临时诊断，定位后回滚）
+      // ignore: avoid_print
+      print('P5-09p-PROBE request-post-refused op=$operation id=$id failed=$_failed closed=$_closed closing=$closing');
+      throw const StoreFailure();
+    }
     return result;
   }
 
@@ -497,6 +513,9 @@ final class EncryptedStore {
   Future<void> close() => _finish(false);
   Future<void> closeAndErase() => _finish(true);
   Future<void> _finish(bool erase) {
+    // P5-09p-PROBE（临时诊断，定位后回滚）
+    // ignore: avoid_print
+    print('P5-09p-PROBE store-finish erase=$erase closed=$_closed failed=$_failed');
     if (_closing != null) {
       if (!erase) return _closing!;
       return _erasing ??= () async {
@@ -552,6 +571,9 @@ final class EncryptedStore {
         }
       } finally {
         _responses.close();
+        // P5-09p-PROBE（临时诊断，定位后回滚）
+        // ignore: avoid_print
+        print('P5-09p-PROBE store-close-final waiters=${_waiting.length}');
         for (final pending in _waiting.values) {
           pending.completeError(const StoreFailure());
         }

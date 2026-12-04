@@ -579,7 +579,11 @@ Future<void> storeWorkerMain(List<Object?> args) async {
           throw StateError('invalid');
         }
         replies.send([id, true, result]);
-      } catch (_) {
+      } catch (e, s) {
+        // P5-09p-PROBE（临时诊断，定位后回滚）：错误细节在响应中被 [id,false,null]
+        // 设计性丢弃，这里在丢弃前打印原始错误。
+        // ignore: avoid_print
+        print('P5-09p-PROBE worker-error op=$operation id=$id err=$e stack=${s.toString().split('\n').take(5).join(' / ')}');
         replies.send([id, false, null]);
       }
     }
