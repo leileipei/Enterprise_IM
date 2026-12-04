@@ -3,17 +3,25 @@ name: Flaky repro loop (temporary diagnostic)
 # P5-09p 临时诊断 workflow：固定复现 mobile_notification_navigation_test.dart 的
 # Linux 间歇性失败（P5-09o §7）。仅 workflow_dispatch 手动触发；根因定位后本
 # 文件随插桩一并删除，不合入 main。
+# mode=target：只循环目标测试文件（快，配 cpu_load 模拟争用）；
+# mode=full：循环全量套件（忠实还原原始失败上下文：~30 文件并行原生争用）。
+# 装配缺陷记录：初版 loop 步骤漏 working-directory → 40 轮全部
+# "No pubspec.yaml file found"（run 47399446827，失败尝试保留）。
 'on':
   workflow_dispatch:
     inputs:
+      mode:
+        description: 'target=单文件循环 / full=全量套件循环'
+        required: true
+        default: 'full'
       iterations:
-        description: '目标用例循环轮数'
+        description: '循环轮数'
         required: true
-        default: '40'
+        default: '15'
       cpu_load:
-        description: 'CPU 负载进程数（模拟 runner 争用）'
+        description: 'CPU 负载进程数（0=原生争用，不加负载）'
         required: true
-        default: '6'
+        default: '0'
 
 permissions:
   contents: read
@@ -64,20 +72,27 @@ jobs:
             echo $! >> "$RUNNER_TEMP/load.pids"
           done
       - name: Loop target test
+        working-directory: clients/enterprise_im
         env:
+          MODE: ${{ inputs.mode }}
           ITERATIONS: ${{ inputs.iterations }}
         run: |
           set -uo pipefail
+          if [ "$MODE" = "target" ]; then
+            set -- test/mobile_notification_navigation_test.dart
+          else
+            set --
+          fi
           reds=0
           for i in $(seq 1 "$ITERATIONS"); do
-            if "$IM_FLUTTER_SDK/bin/flutter" test --no-pub test/mobile_notification_navigation_test.dart; then
+            if "$IM_FLUTTER_SDK/bin/flutter" test --no-pub "$@"; then
               echo "ITER $i GREEN"
             else
               reds=$((reds+1))
               echo "ITER $i RED"
             fi
           done
-          echo "SUMMARY reds=$reds/$ITERATIONS"
+          echo "SUMMARY mode=$MODE reds=$reds/$ITERATIONS"
           [ "$reds" -eq 0 ]
       - name: Stop CPU load
         if: always()
