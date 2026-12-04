@@ -69,9 +69,6 @@ class _FileUploadPanelState extends State<FileUploadPanel> {
     try {
       await work();
     } catch (e) {
-      // P5-09p-PROBE（临时诊断，定位后回滚）
-      // ignore: avoid_print
-      print('P5-09p-PROBE panel-work-threw err=$e mounted=$mounted');
       final code = e is ApiFailure ? e.code : null;
       if (!mounted || (code != null && (ignoreCode?.call(code) ?? false)))
         return;
@@ -85,15 +82,7 @@ class _FileUploadPanelState extends State<FileUploadPanel> {
         _ => failedNotice ?? '文件操作未确认，请重试原操作或明确放弃。',
       };
     } finally {
-      try {
-        await widget.onChanged();
-      } catch (e, s) {
-        // P5-09p-PROBE（临时诊断，定位后回滚）：onChanged 抛错即从此处经
-        // unawaited 泄漏为未处理异步错误（逃逸路径实证探针）。
-        // ignore: avoid_print
-        print('P5-09p-PROBE panel-finally-onChanged-threw err=$e mounted=$mounted stack=${s.toString().split('\n').take(6).join(' / ')}');
-        rethrow;
-      }
+      await widget.onChanged();
       if (mounted) setState(() => _busy = false);
     }
   }
