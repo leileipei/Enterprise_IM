@@ -30,12 +30,20 @@ class _FileUploadPanelState extends State<FileUploadPanel> {
   final _caption = TextEditingController();
   bool _busy = false, _restored = false;
   String? _notice;
+  // A recreated panel restores while a continuation started by a disposed
+  // State still owns the transfer; that in-flight operation drives the UI
+  // through its state changes, so its conflict is not an error to display.
+  static bool _inFlightOwner(String code) => code == 'context_in_progress';
+
   @override
   void initState() {
     super.initState();
     if (widget.enabled) {
       _restored = true;
-      unawaited(_run(() => widget.transfer.restore(widget.context)));
+      unawaited(
+        _run(() => widget.transfer.restore(widget.context),
+            ignoreCode: _inFlightOwner),
+      );
     }
   }
 
@@ -46,28 +54,33 @@ class _FileUploadPanelState extends State<FileUploadPanel> {
       _restored = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && widget.enabled)
-          unawaited(_run(() => widget.transfer.restore(widget.context)));
+          unawaited(
+            _run(() => widget.transfer.restore(widget.context),
+                ignoreCode: _inFlightOwner),
+          );
       });
     }
   }
 
   Future<void> _run(Future<void> Function() work,
-      {String? failedNotice}) async {
+      {String? failedNotice, bool Function(String code)? ignoreCode}) async {
     if (_busy) return;
     setState(() => _busy = true);
     try {
       await work();
     } catch (e) {
-      if (mounted)
-        _notice = switch (e is ApiFailure ? e.code : null) {
-          'upload_context_mismatch' => '请选择原文件继续，文件内容和名称须一致。',
-          'file_not_ready' => '文件尚未通过扫描。',
-          'file_too_large' => '附件须大于0且不超过25MiB。',
-          'file_type_not_allowed' => '仅支持PDF、PNG、JPEG、TXT。',
-          // A failed status query leaves the file operation itself
-          // confirmed; do not offer to abandon it.
-          _ => failedNotice ?? '文件操作未确认，请重试原操作或明确放弃。',
-        };
+      final code = e is ApiFailure ? e.code : null;
+      if (!mounted || (code != null && (ignoreCode?.call(code) ?? false)))
+        return;
+      _notice = switch (code) {
+        'upload_context_mismatch' => '请选择原文件继续，文件内容和名称须一致。',
+        'file_not_ready' => '文件尚未通过扫描。',
+        'file_too_large' => '附件须大于0且不超过25MiB。',
+        'file_type_not_allowed' => '仅支持PDF、PNG、JPEG、TXT。',
+        // A failed status query leaves the file operation itself
+        // confirmed; do not offer to abandon it.
+        _ => failedNotice ?? '文件操作未确认，请重试原操作或明确放弃。',
+      };
     } finally {
       await widget.onChanged();
       if (mounted) setState(() => _busy = false);
@@ -77,7 +90,21 @@ class _FileUploadPanelState extends State<FileUploadPanel> {
   Future<void> _pick() async {
     await _run(() async {
       final file = await (widget.pick?.call() ?? FilePicker().pick());
-      if (file == null || !mounted) return;
+      if (file == null) return;
+      if (!mounted) {
+        // The chooser takes the app to the background; this State can be
+        // disposed while it is open (engine evict / rebuild). The transfer
+        // outlives the panel and persists the pending upload, so continue
+        // through it instead of silently dropping the chosen file.
+        if (widget.transfer.busy) return;
+        try {
+          await widget.transfer.reserveAndUpload(widget.context, file);
+        } catch (_) {
+          // The conversation closed with the view; its transfer is closed
+          // and there is nothing left to continue.
+        }
+        return;
+      }
       _notice = null;
       await widget.transfer.reserveAndUpload(widget.context, file);
     });

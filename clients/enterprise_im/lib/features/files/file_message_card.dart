@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../../core/protocol/models.dart';
 import '../../core/sync/client_context.dart';
 import 'file_download.dart';
@@ -45,10 +46,13 @@ class _FileMessageCardState extends State<FileMessageCard> {
         if (mounted) _notice = saved ? '已导出到选择的位置' : '已取消导出';
       } else
         _notice = '已下载到本机私有缓存，导出需重新验证授权';
-    } catch (_) {
+    } catch (e) {
       if (mounted) {
         _artifact = null;
-        _notice = '文件操作未完成或授权已失效，请刷新消息后重试。';
+        final code = e is PlatformException ? e.code : null;
+        _notice = code == 'export_finish_failed'
+            ? '导出最终写入失败，请重试导出。'
+            : '文件操作未完成或授权已失效，请刷新消息后重试。';
       }
     } finally {
       if (mounted) setState(() => _busy = false);

@@ -49,6 +49,11 @@ final class FileDownload {
   Future<Object?>? _flight;
   Future<void>? _closing;
   bool _closed = false, _exporting = false;
+
+  // True while an export awaits or moves the destination-chooser dialog. The
+  // owning page must keep this transfer alive across that background phase;
+  // closing it there cancels the in-flight export stream.
+  bool get exportInProgress => !_closed && _exporting;
   FileDownload(
     this.memberships, {
     FileWireTransport? wire,
@@ -301,29 +306,47 @@ final class FileDownload {
     _exporting = true;
     final cancel = Cancellation();
     _exportCancel = cancel;
-    final timer = Timer(
-      artifact._deadline - LeaseClock.monotonicNow(),
-      cancel.cancel,
-    );
+    // Destination selection backgrounds the page; the owning view redacts
+    // its read lease across that phase and reissues it on resume. The
+    // export must not be bounded by the pre-choice lease: reauthorization
+    // below is gated by the grants that survive the background phase, and
+    // the content GET reauthorizes against current server policy.
+    Duration reauthorization() {
+      final expiry = artifact._message.contentExpiresAt;
+      var budget = expiry == null
+          ? Duration.zero
+          : expiry.difference(DateTime.now());
+      final session = ctx.session.remaining;
+      if (session < budget) budget = session;
+      final admission = memberships.current?.remaining;
+      if (admission != null && admission < budget) budget = admission;
+      return budget;
+    }
+    var grace = artifact._message.contentExpiresAt == null
+        ? const Duration(minutes: 30)
+        : artifact._message.contentExpiresAt!.difference(DateTime.now());
+    if (grace < Duration.zero) grace = Duration.zero;
+    if (grace > const Duration(minutes: 30)) grace = const Duration(minutes: 30);
+    final timer = Timer(grace, cancel.cancel);
     try {
       Stream<List<int>> contents() async* {
         cancel.check();
-        _check(ctx, artifact._remaining, deadline: artifact._deadline);
+        _check(ctx, reauthorization);
         // Destination selection may have changed policy or kept the dialog open.
         // Obtain a new server-authorized stream rather than export the old spool.
         final fresh = await downloadAuthorized(
           ctx,
           artifact._message,
-          authorizationRemaining: artifact._remaining,
+          authorizationRemaining: reauthorization,
         );
         try {
           await for (final chunk in fresh._file.openRead()) {
             cancel.check();
-            _check(ctx, artifact._remaining, deadline: artifact._deadline);
+            _check(ctx, reauthorization);
             yield chunk;
           }
           cancel.check();
-          _check(ctx, artifact._remaining, deadline: artifact._deadline);
+          _check(ctx, reauthorization);
         } finally {
           await _erase(fresh);
         }

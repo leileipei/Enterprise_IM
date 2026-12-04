@@ -28,6 +28,7 @@ class MessagePage extends StatefulWidget {
 class _MessagePageState extends State<MessagePage> {
   String? _notice;
   FileDownload? _downloads;
+  FileDownload? debugCurrentDownload() => _downloads;
   int _draft = 0;
   bool _leaving = false, _allowLeave = false;
   @override
@@ -41,6 +42,11 @@ class _MessagePageState extends State<MessagePage> {
   void _changed() {
     if (widget.view.context == null || !widget.view.activity.foreground) {
       final downloads = _downloads;
+      if (downloads != null && downloads.exportInProgress) {
+        // A destination-chooser export must survive the background phase;
+        // the next foreground event recreates a fresh transfer.
+        return;
+      }
       _downloads = null;
       if (downloads != null) unawaited(downloads.close());
     } else {

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:enterprise_im/features/files/file_transfer.dart';
@@ -81,6 +83,77 @@ void main() {
       expect(
         await tester.runAsync(() => owner.current!.store.pendingUpload()),
         isNull,
+      );
+    },
+  );
+  testWidgets(
+    'picker result returned to a disposed panel continues through the transfer',
+    (tester) async {
+      var state = 'allocated';
+      final owner = (await tester.runAsync(
+        () => nav.owner(
+          (r, _) async => oidc.response(
+            r.uri.path.endsWith('/messages')
+                ? sending.ack()
+                : files.status(state),
+          ),
+        ),
+      ))!;
+      final (roles, ctx) = (await tester.runAsync(
+        () => sending.admission(owner),
+      ))!;
+      final sender = (await tester.runAsync(
+        () => sending.controller(roles, ctx),
+      ))!;
+      final wire = files.UploadWire();
+      final transfer = FileTransfer(roles, sender, wire: wire);
+      final unmount = Completer<void>();
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox());
+        await tester.runAsync(transfer.close);
+        roles.close();
+        await tester.runAsync(owner.logout);
+      });
+      Widget panel() => FileUploadPanel(
+        transfer: transfer,
+        context: ctx,
+        enabled: true,
+        pick: () async {
+          // The chooser takes the app to the background; the test body swaps
+          // the tree (disposing the panel) before the choice comes back.
+          await unmount.future;
+          return files.selection();
+        },
+        bind: transfer.bindToMessage,
+        onChanged: () async {},
+      );
+      await tester.pumpWidget(
+        MaterialApp(home: Scaffold(body: panel())),
+      );
+      await pumpUntil(
+        tester,
+        () => find.byType(LinearProgressIndicator).evaluate().isEmpty,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('选择附件'));
+      await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+      unmount.complete();
+      await pumpUntil(tester, () => wire.uploads == 1);
+      // The recreated panel observes the in-flight state without an error.
+      await tester.pumpWidget(
+        MaterialApp(home: Scaffold(body: panel())),
+      );
+      await pumpUntil(
+        tester,
+        () => find.text('等待扫描').evaluate().isNotEmpty,
+      );
+      // No pumpAndSettle here: the in-flight upload keeps the progress
+      // animation running, so settle would time out. The assertions read the
+      // frame pumpUntil just produced.
+      expect(find.textContaining('未确认'), findsNothing);
+      expect(
+        await tester.runAsync(() => owner.current!.store.pendingUpload()),
+        isNotNull,
       );
     },
   );

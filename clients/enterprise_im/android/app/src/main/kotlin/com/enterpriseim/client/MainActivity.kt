@@ -60,7 +60,9 @@ class MainActivity : FlutterActivity() {
     override fun shouldDestroyEngineWithHost(): Boolean = false
 
     private fun error(result: MethodChannel.Result, failure: Exception) {
-        if (failure is ExportManager.CleanupException) {
+        if (failure is ExportSession.StageFailure) {
+            result.error("export_finish_failed", "Export final write failed after retries", null)
+        } else if (failure is ExportManager.CleanupException) {
             result.error("export_cleanup_failed", "Export destination cleanup failed; retry required", null)
         } else if (failure is ExportManager.BusyException) {
             result.error("export_busy", "Another export is active", null)
