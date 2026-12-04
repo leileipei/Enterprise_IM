@@ -51,7 +51,8 @@ jobs:
           echo "PUB_CACHE=$task_root/pub-cache" >> "$GITHUB_ENV"
       - name: Pub get
         working-directory: clients/enterprise_im
-        run: "$IM_FLUTTER_SDK/bin/flutter" pub get --enforce-lockfile
+        run: |
+          "$IM_FLUTTER_SDK/bin/flutter" pub get --enforce-lockfile
       - name: Start CPU load
         env:
           CPU_LOAD: ${{ inputs.cpu_load }}
