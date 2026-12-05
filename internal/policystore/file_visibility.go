@@ -212,6 +212,12 @@ func evaluateFileVisibility(f fileVisibilityFacts, fresh time.Time) (files.Metad
 	if !memberActiveAt(actor, fresh) {
 		return fail(filedownload.ErrInvalidIdentity)
 	}
+	// The shared loader already rejects non-ready metadata; this pins the
+	// evaluator's own contract so the scan gate cannot be bypassed by a
+	// future caller that assembles facts without the loader.
+	if m.State != files.StateReady {
+		return fail(filedownload.ErrNotFound)
+	}
 	if p := filterDirectHistoryBatch(scope, batch, fresh); len(p.Messages) != 1 || p.Messages[0].Redacted || groupHistoryDenialsActive(groupDenials, fresh) {
 		return fail(filedownload.ErrNotFound)
 	}
