@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
 import 'package:sqlite3/sqlite3.dart';
 import '../protocol/seq.dart';
+import 'storage_diagnostics.dart';
 
 Object? canonical(Object? value) {
   if (value is Map<String, Object?>) {
@@ -579,12 +580,14 @@ Future<void> storeWorkerMain(List<Object?> args) async {
           throw StateError('invalid');
         }
         replies.send([id, true, result]);
-      } catch (_) {
-        replies.send([id, false, null]);
+      } catch (error) {
+        // The sanitized summary rides in the reply's unused detail slot; the
+        // main isolate still completes the request with a bare StoreFailure.
+        replies.send([id, false, sanitizeStoreError(error)]);
       }
     }
-  } catch (_) {
-    startup.send(null);
+  } catch (error) {
+    startup.send(['fatal', sanitizeStoreError(error)]);
   } finally {
     database?.close();
     commands.close();

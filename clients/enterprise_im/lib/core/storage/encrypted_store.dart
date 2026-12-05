@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'store_worker.dart';
 import 'records.dart';
+import 'storage_diagnostics.dart';
 import '../protocol/models.dart';
 import '../protocol/seq.dart';
 
@@ -26,6 +27,7 @@ final class EncryptedStore {
   static final _activePaths = <String>{};
   static final _owners = <String, Object>{};
   final Map<int, Completer<Object?>> _waiting = {};
+  final Map<int, String> _pendingOps = {};
   final _readingGrants = <String, LeaseClock>{};
   int _grantEpoch = 0;
   int _requestId = 0;
@@ -41,12 +43,41 @@ final class EncryptedStore {
     this._path,
     this._owner,
   );
+  /// Diagnostics sink for failure attribution. Receives short sanitized
+  /// messages on failure paths only (never on success paths); when unset,
+  /// messages go to stderr. A throwing sink is contained: diagnostics are
+  /// best-effort and never affect storage outcomes.
+  static void Function(String)? onDiagnostic;
+
+  static void _diagnostic(String message) {
+    try {
+      final sink = onDiagnostic;
+      if (sink != null) {
+        sink(message);
+      } else {
+        stderr.writeln('[enterprise_im.store] $message');
+      }
+    } catch (_) {
+      // Best-effort by contract.
+    }
+  }
+
+  static String _detailText(Object? detail) {
+    if (detail is! String) return 'none';
+    final flat = detail.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return flat.length <= 200 ? flat : '${flat.substring(0, 200)}...';
+  }
+
   void _onReply(List<Object?> message) {
+    final operation = _pendingOps.remove(message[0]);
     final pending = _waiting.remove(message[0]);
     if (pending == null) return;
     if (message[1] == true) {
       pending.complete(message[2]);
     } else {
+      _diagnostic(
+        'request failed op=${operation ?? '?'} detail=${_detailText(message[2])}',
+      );
       pending.completeError(const StoreFailure());
     }
   }
@@ -54,10 +85,19 @@ final class EncryptedStore {
   void _onWorkerFailure() {
     _failed = true;
     invalidateReading();
+    // A clean close also produces a worker exit event; stay silent there
+    // unless something was actually dropped or the close never completed.
+    if (_waiting.isNotEmpty || !_closed) {
+      _diagnostic(
+        'worker failure, dropping ${_waiting.length} pending request(s): '
+        '${_pendingOps.values.take(8).join(',')}',
+      );
+    }
     for (final pending in _waiting.values) {
       pending.completeError(const StoreFailure());
     }
     _waiting.clear();
+    _pendingOps.clear();
   }
 
   static Future<EncryptedStore> open(
@@ -92,6 +132,8 @@ final class EncryptedStore {
         store?._onReply(raw);
       } else {
         if (raw == null && !exited.isCompleted) exited.complete();
+        // An uncaught worker error arrives here as the error object itself.
+        if (raw != null) _diagnostic('worker fatal ${sanitizeStoreError(raw)}');
         if (!failed.isCompleted) failed.complete();
         store?._onWorkerFailure();
       }
@@ -116,6 +158,11 @@ final class EncryptedStore {
         startup.first,
         failed.future.then((_) => null),
       ]).timeout(const Duration(seconds: 15));
+      if (result is List<Object?> &&
+          result.length == 2 &&
+          result[0] == 'fatal') {
+        _diagnostic('worker startup failed ${_detailText(result[1])}');
+      }
       if (result is! SendPort || failed.isCompleted) throw const StoreFailure();
       store = EncryptedStore._(
         responses,
@@ -196,13 +243,26 @@ final class EncryptedStore {
     Object? payload, {
     bool closing = false,
   }) async {
-    if (_failed || (_closed && !closing)) throw const StoreFailure();
+    if (_failed || (_closed && !closing)) {
+      _diagnostic(
+        'request refused op=$operation '
+        'state=${_closed ? 'closed' : (_failed ? 'failed' : 'unknown')}',
+      );
+      throw const StoreFailure();
+    }
     final id = ++_requestId;
     final reply = Completer<Object?>();
     _waiting[id] = reply;
+    _pendingOps[id] = operation;
     _commands.send([id, operation, payload, generation]);
     final result = await reply.future;
-    if (_failed || (_closed && !closing)) throw const StoreFailure();
+    if (_failed || (_closed && !closing)) {
+      _diagnostic(
+        'request result dropped op=$operation '
+        'state=${_closed ? 'closed' : (_failed ? 'failed' : 'unknown')}',
+      );
+      throw const StoreFailure();
+    }
     return result;
   }
 
@@ -556,6 +616,7 @@ final class EncryptedStore {
           pending.completeError(const StoreFailure());
         }
         _waiting.clear();
+        _pendingOps.clear();
         if (identical(_owners[_path], _owner)) _activePaths.remove(_path);
       }
       if (closeError != null) throw const StoreFailure();
