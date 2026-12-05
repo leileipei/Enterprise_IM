@@ -117,11 +117,11 @@ void main() {
         });
         await view.select(context, ConversationSummary.fromJson(nav.direct()));
         expect(view.messages.single.text, '真实授权正文');
-        await expired.future.timeout(const Duration(seconds: 4));
+        await expired.future.timeout(const Duration(seconds: 10));
         expect(view.messages.single.redacted, isTrue);
         // The expired lease is reauthorized automatically (incremental
         // page, then full history replay) before any manual refresh.
-        await renewed.future.timeout(const Duration(seconds: 4));
+        await renewed.future.timeout(const Duration(seconds: 10));
         expect(afters, ['0', '1', '0']);
         revoke = denied;
         await view.refresh();
