@@ -1,0 +1,27 @@
+# Keep the Docker build context small without breaking `go build`.
+# Everything the Go toolchain needs (go.mod, go.sum, cmd/, internal/, including
+# the go:embed'd internal/webclient/assets) must stay; only VCS metadata,
+# non-Go deliverables, and test-only trees are excluded.
+
+.git
+.github
+.gitignore
+.gitattributes
+
+# Non-Go deliverables and local tooling
+docs
+clients
+.superpowers
+bin
+node_modules
+**/e2e
+*.docx
+*.zip
+*.md
+
+# Test-only trees (not needed to build the binaries)
+**/*_test.go
+testdata
+scripts/fixtures
+scripts/integration
+scripts/tests
