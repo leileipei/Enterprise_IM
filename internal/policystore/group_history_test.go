@@ -403,3 +403,64 @@ func TestHistoryFinalGroupPolicyTime(t *testing.T) {
 		t.Fatalf("expired body %+v %v", page, err)
 	}
 }
+
+// A group pull must hold the policy pointer FOR SHARE while reading, exactly
+// like the direct history path: a concurrent policy publication cannot land
+// between rule selection and message filtering.
+func TestPullGroupTextMessagesHoldsPolicyPointerDuringRead(t *testing.T) {
+	ctx := context.Background()
+	conn := db(t)
+	seed(t, conn)
+	grantPublisher(t, conn)
+	svc := policystore.Service{DB: conn, Now: func() time.Time { return at }}
+	group, err := svc.CreateGroup(ctx, publisher(), createGroupRequest(targetM2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertGroupHistoryMessage(t, conn, group.ID, 1, adminA, adminM, "锁内正文")
+	if _, err := svc.Publish(ctx, publisher(), 0,
+		[]policy.Rule{{ID: "pointer-baseline", TenantID: tenantA, Effect: policy.EffectIsolate,
+			Action: policy.ActionSendMessage, SourceOrganizationID: orgA, TargetOrganizationID: orgA,
+			EffectiveFrom: at.Add(-time.Hour), Reason: "baseline"}}, "baseline"); err != nil {
+		t.Fatal(err)
+	}
+	holder := secondDB(t, conn)
+	if _, err := holder.Exec(ctx, "BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = holder.Exec(ctx, "ROLLBACK") }()
+	// FOR UPDATE models the in-flight publication: its row-exclusive lock
+	// conflicts with the pull's FOR SHARE pointer lock. (Two FOR SHARE locks
+	// would be compatible and would not block each other.)
+	if _, err := holder.Exec(ctx,
+		"SELECT current_version FROM policy_current WHERE tenant_id=$1 FOR UPDATE", tenantA); err != nil {
+		t.Fatal(err)
+	}
+	type pullResult struct {
+		page policystore.MessagePage
+		err  error
+	}
+	done := make(chan pullResult, 1)
+	go func() {
+		page, err := svc.PullGroupTextMessages(ctx, groupMemberIdentity(), group.ID, 0, 10)
+		done <- pullResult{page, err}
+	}()
+	select {
+	case got := <-done:
+		_, _ = holder.Exec(ctx, "COMMIT")
+		t.Fatalf("group pull completed without waiting on the policy pointer lock: %+v %v", got.page, got.err)
+	case <-time.After(2 * time.Second):
+	}
+	if _, err := holder.Exec(ctx, "COMMIT"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-done:
+		if got.err != nil || len(got.page.Messages) != 1 || got.page.Messages[0].Redacted ||
+			got.page.Messages[0].Text != "锁内正文" {
+			t.Fatalf("group pull after pointer release: %+v %v", got.page, got.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("group pull did not finish after the policy pointer lock was released")
+	}
+}

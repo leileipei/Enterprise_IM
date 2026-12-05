@@ -115,12 +115,13 @@ func (s Service) readGroupTextMessages(ctx context.Context, id access.TrustedIde
 	if err != nil {
 		return MessagePage{}, err
 	}
-	if action == "message_search" {
-		var pointer int64
-		err = tx.QueryRow(ctx, "SELECT current_version FROM policy_current WHERE tenant_id=$1 FOR SHARE", id.TenantID).Scan(&pointer)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return MessagePage{}, err
-		}
+	// Hold the policy pointer during the read, mirroring the direct history
+	// path, so a new hard deny cannot be published between policy selection
+	// and message filtering.
+	var pointer int64
+	err = tx.QueryRow(ctx, "SELECT current_version FROM policy_current WHERE tenant_id=$1 FOR SHARE", id.TenantID).Scan(&pointer)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return MessagePage{}, err
 	}
 	version, err := currentVersion(ctx, tx, id.TenantID)
 	if err != nil {
