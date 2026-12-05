@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import '../../core/protocol/api_client.dart';
 import '../../core/protocol/models.dart';
 import '../../core/protocol/seq.dart';
+import '../../core/storage/encrypted_store.dart';
 import '../../core/storage/records.dart';
 import '../../core/sync/sync_engine.dart';
 import '../../core/sync/sync_coordinator.dart';
@@ -486,6 +487,12 @@ final class ConversationView extends ChangeNotifier {
       if (_active && epoch == _epoch) {
         try {
           await _loadPending(epoch);
+        } on StoreFailure {
+          // Best-effort pending refresh: when the store closed during
+          // teardown, _loadPending throws StoreFailure and there is nothing
+          // left to refresh. Contain that one type so it cannot escape the
+          // finally and mask the operation's own outcome; any other failure
+          // still surfaces unchanged.
         } finally {
           if (!_disposed) {
             _sending = false;

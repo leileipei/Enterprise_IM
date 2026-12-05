@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:enterprise_im/core/auth/client_session.dart';
 import 'package:enterprise_im/core/protocol/api_client.dart';
 import 'package:enterprise_im/core/protocol/models.dart';
 import 'package:enterprise_im/core/storage/encrypted_store.dart';
@@ -346,6 +347,62 @@ void main() {
       expect(notifications, 1);
       expect(view.canSend, isTrue);
       expect(view.messages.single.text, '真实授权正文');
+    },
+  );
+
+  test(
+    'send refresh hitting a closed store is contained and clears sending',
+    () async {
+      late ClientSession owner;
+      var sent = false;
+      final diagnostics = <String>[];
+      EncryptedStore.onDiagnostic = diagnostics.add;
+      addTearDown(() => EncryptedStore.onDiagnostic = null);
+      owner = await nav.owner((r, _) async {
+        if (r.uri.path.endsWith('/tickets'))
+          throw const ApiFailure('unavailable');
+        if (r.uri.path.endsWith('/messages')) {
+          sent = true;
+          return oidc.response(sending.ack());
+        }
+        if (r.uri.path.endsWith('/sync')) {
+          // The store closes the way a logout/teardown does it: while the
+          // post-send sync is in flight. The coordinator swallows the
+          // resulting StoreFailure; the view's pending refresh then hits
+          // the closed store — that escape must be contained, not leaked.
+          if (sent) {
+            await owner.current!.store.close();
+            return oidc.response(page(empty: true));
+          }
+          return oidc.response(page());
+        }
+        if (r.uri.path.endsWith('/delivered'))
+          return oidc.response(disk.state());
+        return metadata(r);
+      });
+      addTearDown(owner.logout);
+      final (roles, context) = await sending.admission(owner);
+      addTearDown(roles.close);
+      final activity = AppActivity()
+        ..update(foreground: true, focused: true, activeConversation: nav.dm);
+      addTearDown(activity.dispose);
+      final view = ConversationView(
+        roles,
+        activity,
+        connector: OfflineSocket(),
+      );
+      addTearDown(view.close);
+      await view.select(context, ConversationSummary.fromJson(nav.direct()));
+      expect(view.canSend, isTrue);
+      await view.sendText('收尾正文');
+      expect(sent, isTrue);
+      expect(view.sending, isFalse);
+      expect(
+        diagnostics.any(
+          (m) => m.startsWith('request refused') && m.contains('state=closed'),
+        ),
+        isTrue,
+      );
     },
   );
 
