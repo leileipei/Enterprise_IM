@@ -11,7 +11,8 @@ type Pinger interface {
 	Ping(context.Context) error
 }
 
-// Handler exposes only operational probes until authenticated business APIs exist.
+// Handler exposes the operational probes; authenticated business routes are
+// layered on top by the HandlerWithXxx decorators.
 func Handler(database Pinger) http.Handler {
 	return newMux(database)
 }
