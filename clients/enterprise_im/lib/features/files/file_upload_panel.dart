@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import '../../core/protocol/api_client.dart';
+import '../../core/storage/encrypted_store.dart';
 import '../../core/sync/client_context.dart';
 import '../../platform/file_picker.dart';
 import 'file_transfer.dart';
@@ -82,7 +83,15 @@ class _FileUploadPanelState extends State<FileUploadPanel> {
         _ => failedNotice ?? '文件操作未确认，请重试原操作或明确放弃。',
       };
     } finally {
-      await widget.onChanged();
+      // Best-effort pending refresh: when the conversation store closed
+      // during teardown, reloadPending throws StoreFailure and there is
+      // nothing left to refresh. Contain that one type so it cannot escape
+      // as an uncaught error; any other failure still surfaces unchanged.
+      try {
+        await widget.onChanged();
+      } on StoreFailure {
+        // The store closed with the conversation; the refresh is moot.
+      }
       if (mounted) setState(() => _busy = false);
     }
   }

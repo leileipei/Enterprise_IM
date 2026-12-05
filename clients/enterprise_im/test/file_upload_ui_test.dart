@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:enterprise_im/core/storage/encrypted_store.dart';
 import 'package:enterprise_im/features/files/file_transfer.dart';
 import 'package:enterprise_im/features/files/file_upload_panel.dart';
 import 'auth_test.dart' as oidc;
@@ -154,6 +155,129 @@ void main() {
       expect(
         await tester.runAsync(() => owner.current!.store.pendingUpload()),
         isNotNull,
+      );
+    },
+  );
+  testWidgets(
+    'panel refresh hitting a closed store is contained and clears busy',
+    (tester) async {
+      var state = 'allocated';
+      final owner = (await tester.runAsync(
+        () => nav.owner(
+          (r, _) async => oidc.response(
+            r.uri.path.endsWith('/messages')
+                ? sending.ack()
+                : files.status(state),
+          ),
+        ),
+      ))!;
+      final (roles, ctx) = (await tester.runAsync(
+        () => sending.admission(owner),
+      ))!;
+      final sender = (await tester.runAsync(
+        () => sending.controller(roles, ctx),
+      ))!;
+      final transfer = FileTransfer(roles, sender, wire: files.UploadWire());
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox());
+        await tester.runAsync(transfer.close);
+        roles.close();
+        await tester.runAsync(owner.logout);
+      });
+      var refreshes = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: FileUploadPanel(
+              transfer: transfer,
+              context: ctx,
+              enabled: true,
+              bind: transfer.bindToMessage,
+              onChanged: () async {
+                refreshes++;
+                // H1: the conversation store closed during teardown and
+                // reloadPending throws StoreFailure; the panel must contain
+                // it instead of leaking an uncaught error.
+                throw const StoreFailure();
+              },
+            ),
+          ),
+        ),
+      );
+      await pumpUntil(
+        tester,
+        () => find.byType(LinearProgressIndicator).evaluate().isEmpty,
+      );
+      await tester.pumpAndSettle();
+      expect(refreshes, 1);
+      expect(tester.takeException(), isNull);
+      expect(
+        tester
+            .widget<TextButton>(find.widgetWithText(TextButton, '选择附件'))
+            .onPressed,
+        isNotNull,
+      );
+    },
+  );
+  testWidgets(
+    'panel operation hitting a closed store surfaces a notice, not silence',
+    (tester) async {
+      var state = 'allocated';
+      final owner = (await tester.runAsync(
+        () => nav.owner(
+          (r, _) async => oidc.response(
+            r.uri.path.endsWith('/messages')
+                ? sending.ack()
+                : files.status(state),
+          ),
+        ),
+      ))!;
+      final (roles, ctx) = (await tester.runAsync(
+        () => sending.admission(owner),
+      ))!;
+      final sender = (await tester.runAsync(
+        () => sending.controller(roles, ctx),
+      ))!;
+      final transfer = FileTransfer(roles, sender, wire: files.UploadWire());
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox());
+        await tester.runAsync(transfer.close);
+        roles.close();
+        await tester.runAsync(owner.logout);
+      });
+      final diagnostics = <String>[];
+      EncryptedStore.onDiagnostic = diagnostics.add;
+      addTearDown(() => EncryptedStore.onDiagnostic = null);
+      // The store closes the way a logout/teardown does it: before the
+      // panel's restore run reaches the store. The containment in the
+      // refresh callback must not extend here — the operation-level
+      // StoreFailure has to surface to the user as a notice.
+      await tester.runAsync(() => owner.current!.store.close());
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: FileUploadPanel(
+              transfer: transfer,
+              context: ctx,
+              enabled: true,
+              bind: transfer.bindToMessage,
+              onChanged: () async {},
+            ),
+          ),
+        ),
+      );
+      await pumpUntil(
+        tester,
+        () => find.byType(LinearProgressIndicator).evaluate().isEmpty,
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('未确认'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      expect(
+        diagnostics.any(
+          (m) => m.startsWith('request refused') && m.contains('state=closed'),
+        ),
+        isTrue,
       );
     },
   );
