@@ -408,6 +408,9 @@ func (s Service) sendGroupMessageOnce(ctx context.Context, id access.TrustedIden
 		return MessageACK{}, ErrGroupPolicyBlocked
 	}
 	if groupStatus != "active" {
+		if err := finishMessageSend(ctx, tx, id, groupID, "deny", "conversation_unavailable", at); err != nil {
+			return MessageACK{}, err
+		}
 		return MessageACK{}, ErrMessageNotAvailable
 	}
 	refs, err = loadInviteMembers(ctx, tx, id.TenantID, groupID)
