@@ -8,9 +8,15 @@
 #
 # Build:  docker build -f deploy/Dockerfile -t enterprise-im-backend:<tag> .
 # The build stage downloads Go modules and therefore needs network access.
+# Where proxy.golang.org is unreachable, override the module proxy, e.g.:
+#   docker build --build-arg GOPROXY=https://goproxy.cn,direct ...
 
 # ---- build stage -----------------------------------------------------------
 FROM golang:1.27-alpine AS build
+
+# Module proxy override; the default keeps upstream behavior.
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
 
 WORKDIR /src
 
@@ -18,7 +24,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 
-# Copy the rest of the source (see deploy/.dockerignore for exclusions).
+# Copy the rest of the source (see deploy/Dockerfile.dockerignore for exclusions).
 COPY . .
 
 # Static, trimmed binaries. CGO is disabled: pgx and the whole dependency tree

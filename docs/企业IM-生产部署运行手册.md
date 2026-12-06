@@ -60,7 +60,9 @@ docker build -f deploy/Dockerfile -t enterprise-im-backend:<tag> .
 
 多阶段构建：构建阶段 `golang:1.27-alpine` 拉取模块并编译，运行阶段 `alpine:3.20`
 以非 root 用户 `im` 运行。若构建机无法访问 Docker Hub，可先在联网机器构建后
-`docker save` / `docker load`，或推送到客户私有镜像仓库。
+`docker save` / `docker load`，或推送到客户私有镜像仓库。若构建机无法访问
+`proxy.golang.org`（模块默认代理），用 `--build-arg GOPROXY=<可用镜像>,direct`
+覆盖，例如 `--build-arg GOPROXY=https://goproxy.cn,direct`。
 
 ---
 
