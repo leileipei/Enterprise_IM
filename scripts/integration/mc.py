@@ -50,7 +50,7 @@ def build_parameters(go,private,commit,release):
     private=Path(private).resolve()
     env={'PATH':str(Path(go).parent)+':/usr/bin:/bin','LANG':'C.UTF-8','TZ':'UTC',
          'GOENV':'off','GOWORK':'off','GOTOOLCHAIN':'local','GOOS':'darwin','GOARCH':'arm64',
-         'CGO_ENABLED':'0','GOPROXY':'https://proxy.golang.org','GOSUMDB':'sum.golang.org',
+         'CGO_ENABLED':'0','GOPROXY':'https://goproxy.cn|https://proxy.golang.org,direct','GOSUMDB':'sum.golang.org',
          'GOCACHE':str(private/'go-build'),'GOMODCACHE':str(private/'go-mod'),
          'GOPATH':str(private/'go-path'),'TMPDIR':str(private/'tmp')}
     return [str(go),'build','-mod=readonly','-buildvcs=false','-trimpath','-tags','kqueue',

@@ -37,7 +37,8 @@ def test_environment(tools: Toolchain,private: Path,values: Dict[str,str]) -> Di
         paths=[node_directory]+[path for path in paths if path!=node_directory]
     env=dict(PATH=':'.join(paths+['/opt/homebrew/bin','/usr/local/bin','/usr/bin','/bin','/usr/sbin','/sbin']),
              LANG='C.UTF-8',TZ='UTC',GOWORK='off',GOFLAGS='-mod=readonly -buildvcs=false',
-             GOENV='off',GOTOOLCHAIN='local',PYTHONDONTWRITEBYTECODE='1')
+             GOENV='off',GOTOOLCHAIN='local',PYTHONDONTWRITEBYTECODE='1',
+             GOPROXY='https://goproxy.cn|https://proxy.golang.org,direct')
     env.update({key:str(value) for key,value in directories.items()})
     if 'node_modules' in tools.paths:env['NODE_PATH']=str(tools.paths['node_modules'])
     env.update(values)
