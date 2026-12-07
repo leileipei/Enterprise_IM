@@ -87,6 +87,7 @@ services:
       # IM_OIDC_JWKS_URL: https://sso.example.com/group/keys
       # IM_OIDC_ALLOWED_CLIENT_IDS: enterprise-im-web,enterprise-im-desktop
       # IM_MESSAGE_RATE_PER_SECOND: "10"
+      # IM_METRICS_ENABLED: "true"   # Prometheus /metrics endpoint (off by default)
       # IM_REALTIME_REDIS_URL: redis://redis:6379/0
     ports:
       - "127.0.0.1:${IM_API_PORT:-18080}:8080"

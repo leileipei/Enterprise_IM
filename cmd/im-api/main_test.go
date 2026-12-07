@@ -210,3 +210,18 @@ func TestFileSearchProductionAssembly(t *testing.T) {
 		}
 	}
 }
+
+func TestMetricsConfigRequiresExplicitEnable(t *testing.T) {
+	if enabled, err := metricsEnabledFromEnv(env(nil)); err != nil || enabled {
+		t.Fatal("default must be disabled", enabled, err)
+	}
+	if enabled, err := metricsEnabledFromEnv(env(map[string]string{"IM_METRICS_ENABLED": "false"})); err != nil || enabled {
+		t.Fatal("explicit false must disable", enabled, err)
+	}
+	if enabled, err := metricsEnabledFromEnv(env(map[string]string{"IM_METRICS_ENABLED": "true"})); err != nil || !enabled {
+		t.Fatal("explicit true must enable", enabled, err)
+	}
+	if _, err := metricsEnabledFromEnv(env(map[string]string{"IM_METRICS_ENABLED": "yes"})); err == nil {
+		t.Fatal("garbage value must fail startup")
+	}
+}
