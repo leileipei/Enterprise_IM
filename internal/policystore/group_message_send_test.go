@@ -736,3 +736,35 @@ func TestSendGroupTextMessageConcurrentSequenceAndSameKey(t *testing.T) {
 		t.Fatalf("parallel events: %d %v", events, err)
 	}
 }
+
+func TestSendGroupTextMessageAuditsDenyOnEndedGroup(t *testing.T) {
+	conn := db(t)
+	seed(t, conn)
+	svc := policystore.Service{DB: conn, Now: func() time.Time { return at }}
+	group, err := svc.CreateGroup(context.Background(), publisher(), createGroupRequest(targetM2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(t, conn, "UPDATE conversations SET status='ended' WHERE id=$1", group.ID)
+	if _, err := svc.SendGroupTextMessage(context.Background(), publisher(), group.ID,
+		clientUUIDv7(at, 831), "已结束群消息"); !errors.Is(err, policystore.ErrMessageNotAvailable) {
+		t.Fatalf("ended group send: %v", err)
+	}
+	var audits int
+	if err := conn.QueryRow(context.Background(), `SELECT count(*) FROM audit_events
+ WHERE action='message_send' AND resource_id=$1 AND outcome='deny'
+ AND reason='conversation_unavailable' AND actor_user_id=$2`, group.ID, adminA).Scan(&audits); err != nil || audits != 1 {
+		t.Fatalf("ended group deny audit: %d %v", audits, err)
+	}
+	var messages, outbox int
+	if err := conn.QueryRow(context.Background(), "SELECT count(*) FROM messages WHERE conversation_id=$1", group.ID).Scan(&messages); err != nil || messages != 0 {
+		t.Fatalf("ended group message persisted: %d %v", messages, err)
+	}
+	if err := conn.QueryRow(context.Background(), "SELECT count(*) FROM outbox_events WHERE conversation_id=$1", group.ID).Scan(&outbox); err != nil || outbox != 0 {
+		t.Fatalf("ended group outbox written: %d %v", outbox, err)
+	}
+	var status string
+	if err := conn.QueryRow(context.Background(), "SELECT status FROM conversations WHERE id=$1", group.ID).Scan(&status); err != nil || status != "ended" {
+		t.Fatalf("ended group status changed: %s %v", status, err)
+	}
+}
