@@ -142,7 +142,71 @@ curl -s -o /dev/null -w '%{http_code}\n' "$BASE/api/v1/me"      # 期望 404
 
 ---
 
-## 8. 运维边界
+## 8. 备份与恢复
+
+后端数据库备份与恢复由 `deploy/backup.sh` 与 `deploy/restore.sh` 提供，均为单事务
+`pg_dump` / `psql` 逻辑备份，需在具备 postgres 客户端工具的环境运行（主机安装
+postgresql-client，或复用 postgres 镜像经 compose 网络访问，示例如下）。
+
+### 8.1 备份
+
+```sh
+# 复用 postgres:16-alpine，经 compose 网络连到 postgres 服务；<project> 为 compose 项目名
+docker run --rm --network <project>_default \
+  -v "$PWD/deploy:/deploy:ro" -v "$PWD/backups:/backup" \
+  -e IM_DATABASE_URL="postgres://<user>:<pass>@postgres:5432/<db>?sslmode=disable" \
+  -e BACKUP_DIR=/backup \
+  postgres:16-alpine sh /deploy/backup.sh
+# 产物：<BACKUP_DIR>/enterprise_im-<label>.sql 与同名 .manifest.txt（sha256/大小/耗时）
+```
+
+`backup.sh` 拒绝覆盖已存在的同名备份（退出码 3），避免误毁既有备份。
+
+### 8.2 恢复
+
+```sh
+docker run --rm --network <project>_default \
+  -v "$PWD/deploy:/deploy:ro" -v "$PWD/backups:/backup" \
+  -e IM_DATABASE_URL="postgres://<user>:<pass>@postgres:5432/<db>?sslmode=disable" \
+  -e BACKUP_FILE=/backup/enterprise_im-<label>.sql \
+  postgres:16-alpine sh /deploy/restore.sh
+```
+
+`restore.sh` 将完整 dump（结构 + 数据）应用到目标库。**灾难恢复须指向全新空库**
+（dump 会重建结构），不得对已含对象的库直接恢复；脚本自身不删除任何对象。
+
+### 8.3 演练结果（P5-19，2026-12-07）
+
+postgres 16.14 上完成一次端到端演练（单次可复现，证据见
+`docs/开发增量-P5-19-备份恢复演练-验收记录.md`）：全新库应用 26 迁移并播种核心组织链
+数据 → `backup.sh` 备份（248,807 字节，耗时 0s）→ `DROP DATABASE ... WITH (FORCE)`
+重建空库模拟灾难丢失（验证 0 表）→ `restore.sh` 恢复（耗时 1s）→ 备份前/后完整性
+快照 `diff` **为空**：56 张基表、全部约束（check 208 / fk 123 / unique 105 / pk 117 /
+exclude 5）、各表行数与逐条播种值**逐字节一致**。
+
+结论：备份可产出、可从 dump 完整恢复、数据无损；小数据集恢复耗时为秒级，可作 RTO
+计时基线。**真实 RTO 取决于客户数据量，须在目标规模数据上重测。**
+
+### 8.4 RPO / RTO 与 PITR
+
+- 逻辑备份（`pg_dump`）的 **RPO 等于两次备份间隔**。要满足 ≤5 分钟 RPO，仅靠定期
+  `pg_dump` 不现实，须启用 **WAL 归档 + 时间点恢复（PITR）**。
+- 本部署所用 postgres:16 镜像已验证具备 PITR 能力（`wal_level=replica`、内置
+  `pg_basebackup`/`pg_ctl`/`pg_restore`、`ALTER SYSTEM` 可设归档参数）。生产启用要点：
+  `archive_mode=on` + `archive_command` 指向可靠归档存储 + 定期 `pg_basebackup` 基础
+  备份；故障时以基础备份 + `restore_command` 拉取 WAL，设 `recovery_target_time` 恢复。
+- **RTO ≤ 2 小时、RPO ≤ 5 分钟为计划验收线**；本演练仅证明恢复机制与计时方法，
+  不构成上述指标在客户环境达标的证明。
+
+### 8.5 生产建议
+
+- 备份调度、保留策略、异地/对象存储落地由运维侧制定并监控；备份文件含全量业务数据，
+  须按机密数据管理（加密存储、最小访问、审计）。
+- 定期（至少季度）在隔离环境执行恢复演练并记录耗时，验证备份可用性。
+
+---
+
+## 9. 运维边界
 
 - **备份 / WAL / 存储残留**：正文与摘要清理只清空在线当前行；MVCC 旧版本、WAL、
   归档与备份需独立治理，本打包不证明安全擦除。
@@ -152,7 +216,7 @@ curl -s -o /dev/null -w '%{http_code}\n' "$BASE/api/v1/me"      # 期望 404
 
 ---
 
-## 9. 不证明什么
+## 10. 不证明什么
 
 - 本手册与 `deploy/` 产物只覆盖**后端打包与编排**；不证明客户环境已就绪。
 - 不覆盖四平台客户端的签名、公证、发行与真机验收（独立门禁，见 P5-02）。
