@@ -71,6 +71,11 @@ func runAPI(parent context.Context, getenv func(string) string, logger *slog.Log
 		logger.Error("invalid OIDC configuration")
 		return errors.New("api startup unavailable")
 	}
+	metricsEnabled, err := metricsEnabledFromEnv(getenv)
+	if err != nil {
+		logger.Error("invalid metrics configuration")
+		return errors.New("api startup unavailable")
+	}
 	importEnabled, err := importEnabledFromEnv(getenv, enabled)
 	if err != nil {
 		logger.Error("invalid controlled import configuration")
@@ -297,6 +302,10 @@ func runAPI(parent context.Context, getenv func(string) string, logger *slog.Log
 		logger.Error("runtime readiness unavailable")
 		return errors.New("api startup unavailable")
 	}
+	handler = httpserver.HandlerWithMetrics(handler, metricsEnabled)
+	if metricsEnabled {
+		logger.Info("metrics endpoint enabled", "path", "/metrics")
+	}
 	var importHandlerService httpserver.ImportService
 	if importEnabled {
 		importService, startErr := startImportService(ctx, pool, true)
@@ -423,6 +432,17 @@ func adminConfigFromEnv(getenv func(string) string) (bool, oidcauth.Config, erro
 		return true, config, nil
 	default:
 		return false, oidcauth.Config{}, errors.New("IM_OIDC_ENABLED must be true or false")
+	}
+}
+
+func metricsEnabledFromEnv(getenv func(string) string) (bool, error) {
+	switch getenv("IM_METRICS_ENABLED") {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	default:
+		return false, errors.New("IM_METRICS_ENABLED must be true or false")
 	}
 }
 

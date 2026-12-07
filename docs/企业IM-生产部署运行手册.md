@@ -74,6 +74,7 @@ docker build -f deploy/Dockerfile -t enterprise-im-backend:<tag> .
 | --- | --- | --- |
 | `IM_DATABASE_URL` | 是 | PostgreSQL DSN；生产须显式主机/端口/库/用户，`sslmode=verify-full` + 显式证书路径 |
 | `IM_HTTP_ADDR` | 否 | 监听地址，默认 `:8080` |
+| `IM_METRICS_ENABLED` | 否 | `true` 暴露 `GET /metrics`（Prometheus 文本格式，仅进程/运行时指标）；缺省/`false` 返回 404 |
 | `IM_OIDC_ENABLED` | 启用 IM 时必填 | `true` 才挂载受保护 API；缺省/`false` 仅健康探针 |
 | `IM_OIDC_ISSUER` / `IM_OIDC_AUDIENCE` / `IM_OIDC_JWKS_URL` / `IM_OIDC_ALLOWED_CLIENT_IDS` | 启用 OIDC 时必填 | 见 C1 |
 | `IM_MESSAGE_RATE_PER_SECOND` | 否 | 每用户每秒发送上限，默认 10，范围 1～10000 |
@@ -90,6 +91,12 @@ docker build -f deploy/Dockerfile -t enterprise-im-backend:<tag> .
 - 原生客户端认证：`IM_NATIVE_ENABLED` + 各平台 `IM_NATIVE_*`
 
 凭据一律经环境变量或 secret 注入，**不得**写入镜像、compose 文件或仓库。
+
+监控指标：`IM_METRICS_ENABLED=true` 时 `GET /metrics` 输出 Prometheus 文本格式
+（`text/plain; version=0.0.4`），仅含进程存活、运行时长与 Go 运行时内存/协程计数，
+**不含任何请求内容、身份或租户数据**；默认关闭，未启用时 `/metrics` 返回 404。
+启用后生产应在反向代理层将 `/metrics` 限制为仅内网/监控系统可达，不经公网暴露。
+指标为低频抓取设计（运行时内存统计会短暂停顿），不宜按请求采集。
 
 ---
 
