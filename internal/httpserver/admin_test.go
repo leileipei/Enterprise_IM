@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/leileipei/Enterprise_IM/internal/access"
 )
@@ -46,6 +47,10 @@ type adminStub struct {
 	setStatus         func(context.Context, access.TrustedIdentity, string, string) error
 	grantRole         func(context.Context, access.TrustedIdentity, access.GrantAdminRoleRequest) (string, error)
 	revokeRole        func(context.Context, access.TrustedIdentity, string) error
+	bindIdentity      func(context.Context, access.TrustedIdentity, access.BindExternalIdentityRequest) error
+	disableIdentity   func(context.Context, access.TrustedIdentity, string, string, string) error
+	enableIdentity    func(context.Context, access.TrustedIdentity, string, string, string) error
+	listIdentities    func(context.Context, access.TrustedIdentity, string) ([]access.ExternalIdentity, error)
 }
 
 func (s adminStub) GetManagedPerson(ctx context.Context, id access.TrustedIdentity, target string) (access.Person, error) {
@@ -108,6 +113,22 @@ func (s adminStub) RevokeAdminRole(ctx context.Context, id access.TrustedIdentit
 	return s.revokeRole(ctx, id, grantID)
 }
 
+func (s adminStub) BindExternalIdentity(ctx context.Context, id access.TrustedIdentity, req access.BindExternalIdentityRequest) error {
+	return s.bindIdentity(ctx, id, req)
+}
+
+func (s adminStub) DisableExternalIdentity(ctx context.Context, id access.TrustedIdentity, target, issuer, subject string) error {
+	return s.disableIdentity(ctx, id, target, issuer, subject)
+}
+
+func (s adminStub) EnableExternalIdentity(ctx context.Context, id access.TrustedIdentity, target, issuer, subject string) error {
+	return s.enableIdentity(ctx, id, target, issuer, subject)
+}
+
+func (s adminStub) ListExternalIdentities(ctx context.Context, id access.TrustedIdentity, target string) ([]access.ExternalIdentity, error) {
+	return s.listIdentities(ctx, id, target)
+}
+
 func verified(_ context.Context, token string) (VerifiedIdentity, error) {
 	if token != "verified-token" {
 		return VerifiedIdentity{}, errors.New("secret verifier detail")
@@ -148,6 +169,18 @@ func testAdmin() adminStub {
 			return targetMemID, nil
 		},
 		revokeRole: func(context.Context, access.TrustedIdentity, string) error { return nil },
+		bindIdentity: func(context.Context, access.TrustedIdentity, access.BindExternalIdentityRequest) error {
+			return nil
+		},
+		disableIdentity: func(context.Context, access.TrustedIdentity, string, string, string) error {
+			return nil
+		},
+		enableIdentity: func(context.Context, access.TrustedIdentity, string, string, string) error {
+			return nil
+		},
+		listIdentities: func(context.Context, access.TrustedIdentity, string) ([]access.ExternalIdentity, error) {
+			return []access.ExternalIdentity{}, nil
+		},
 	}
 }
 
@@ -1317,6 +1350,202 @@ func TestAdminEnableDepartmentRejectsBadMethods(t *testing.T) {
 		handler.ServeHTTP(res, adminRequest(method, "/api/v1/admin/departments/"+assignedDeptID+":enable"))
 		if res.Code != http.StatusMethodNotAllowed || res.Header().Get("Allow") != http.MethodPost {
 			t.Fatalf("%s enable: got %d allow=%q want 405 POST", method, res.Code, res.Header().Get("Allow"))
+		}
+	}
+}
+
+func identityAdminHandler(t *testing.T, service AdminService) http.Handler {
+	t.Helper()
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return handler
+}
+
+func TestAdminBindIdentityUsesVerifiedIdentity(t *testing.T) {
+	service := testAdmin()
+	service.bindIdentity = func(_ context.Context, id access.TrustedIdentity, req access.BindExternalIdentityRequest) error {
+		if id != (access.TrustedIdentity{TenantID: tenantID, UserID: actorID, ActingMembershipID: actingID}) {
+			t.Errorf("wrong identity: %+v", id)
+		}
+		if req.UserID != targetUserID || req.Issuer != "https://idp.example.test/corp" || req.Subject != "subj-1" {
+			t.Errorf("wrong request: %+v", req)
+		}
+		return nil
+	}
+	handler := identityAdminHandler(t, service)
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, adminJSONRequest(http.MethodPost, "/api/v1/admin/users/"+targetUserID+"/identities",
+		`{"issuer":"https://idp.example.test/corp","subject":"subj-1"}`))
+	if res.Code != http.StatusNoContent || res.Body.Len() != 0 {
+		t.Errorf("wrong response: %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestAdminIdentityStatusActionsUseVerifiedIdentity(t *testing.T) {
+	body := `{"issuer":"https://idp.example.test/corp","subject":"subj-1"}`
+	for _, tc := range []struct {
+		action string
+		enable bool
+	}{
+		{"identity:disable", false},
+		{"identity:enable", true},
+	} {
+		seen := 0
+		service := testAdmin()
+		check := func(_ context.Context, id access.TrustedIdentity, target, issuer, subject string) error {
+			seen++
+			if id != (access.TrustedIdentity{TenantID: tenantID, UserID: actorID, ActingMembershipID: actingID}) {
+				t.Errorf("%s wrong identity: %+v", tc.action, id)
+			}
+			if target != targetUserID || issuer != "https://idp.example.test/corp" || subject != "subj-1" {
+				t.Errorf("%s wrong triple: %s %s %s", tc.action, target, issuer, subject)
+			}
+			return nil
+		}
+		if tc.enable {
+			service.enableIdentity = check
+		} else {
+			service.disableIdentity = check
+		}
+		handler := identityAdminHandler(t, service)
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, adminJSONRequest(http.MethodPost, "/api/v1/admin/users/"+targetUserID+"/"+tc.action, body))
+		if res.Code != http.StatusNoContent || res.Body.Len() != 0 {
+			t.Errorf("%s wrong response: %d %s", tc.action, res.Code, res.Body.String())
+		}
+		if seen != 1 {
+			t.Errorf("%s called %d times", tc.action, seen)
+		}
+	}
+}
+
+func TestAdminListIdentitiesReturnsBindings(t *testing.T) {
+	service := testAdmin()
+	created := time.Date(2026, 12, 9, 8, 30, 0, 0, time.UTC)
+	service.listIdentities = func(_ context.Context, id access.TrustedIdentity, target string) ([]access.ExternalIdentity, error) {
+		if id != (access.TrustedIdentity{TenantID: tenantID, UserID: actorID, ActingMembershipID: actingID}) {
+			t.Errorf("wrong identity: %+v", id)
+		}
+		if target != targetUserID {
+			t.Errorf("wrong target: %s", target)
+		}
+		return []access.ExternalIdentity{
+			{Issuer: "https://idp.example.test/corp", Subject: "subj-1", Status: "active", CreatedAt: created},
+			{Issuer: "https://local.example.test", Subject: "subj-2", Status: "disabled", CreatedAt: created},
+		}, nil
+	}
+	handler := identityAdminHandler(t, service)
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, adminRequest(http.MethodGet, "/api/v1/admin/users/"+targetUserID+"/identities"))
+	if res.Code != http.StatusOK {
+		t.Fatalf("wrong status: %d %s", res.Code, res.Body.String())
+	}
+	for _, want := range []string{`"identities"`, "https://idp.example.test/corp", "subj-1", "active",
+		"https://local.example.test", "subj-2", "disabled", `"created_at":"2026-12-09T08:30:00Z"`} {
+		if !strings.Contains(res.Body.String(), want) {
+			t.Errorf("body missing %s: %s", want, res.Body.String())
+		}
+	}
+
+	empty := testAdmin()
+	empty.listIdentities = func(context.Context, access.TrustedIdentity, string) ([]access.ExternalIdentity, error) {
+		return []access.ExternalIdentity{}, nil
+	}
+	emptyRes := httptest.NewRecorder()
+	identityAdminHandler(t, empty).ServeHTTP(emptyRes, adminRequest(http.MethodGet, "/api/v1/admin/users/"+targetUserID+"/identities"))
+	if emptyRes.Code != http.StatusOK || !strings.Contains(emptyRes.Body.String(), `"identities":[]`) {
+		t.Errorf("empty list not serialized as array: %d %s", emptyRes.Code, emptyRes.Body.String())
+	}
+}
+
+func TestAdminIdentityRoutesRejectBadPathsAndMethods(t *testing.T) {
+	cases := []struct {
+		method string
+		path   string
+		body   string
+		status int
+	}{
+		{http.MethodGet, "/api/v1/admin/users/not-a-uuid/identities", "", http.StatusBadRequest},
+		{http.MethodGet, "/api/v1/admin/users/" + targetUserID + "/unknown", "", http.StatusNotFound},
+		{http.MethodGet, "/api/v1/admin/users/" + targetUserID + "/identities/extra", "", http.StatusNotFound},
+		{http.MethodDelete, "/api/v1/admin/users/" + targetUserID + "/identities", "", http.StatusMethodNotAllowed},
+		{http.MethodPut, "/api/v1/admin/users/" + targetUserID + "/identities", "", http.StatusMethodNotAllowed},
+		{http.MethodPatch, "/api/v1/admin/users/" + targetUserID + "/identities", "", http.StatusNotFound},
+		{http.MethodPost, "/api/v1/admin/users/not-a-uuid/identities", `{"issuer":"a","subject":"b"}`, http.StatusNotFound},
+		{http.MethodPost, "/api/v1/admin/users/" + targetUserID + "/identities", "", http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/admin/users/" + targetUserID + "/identity:disable", "", http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/admin/users/" + targetUserID + "/identity:enable", "", http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/admin/users/" + targetUserID + "/identities", `not json`, http.StatusBadRequest},
+	}
+	for _, tc := range cases {
+		service := testAdmin()
+		service.bindIdentity = func(context.Context, access.TrustedIdentity, access.BindExternalIdentityRequest) error {
+			t.Errorf("bind must not run for %s %s", tc.method, tc.path)
+			return nil
+		}
+		service.listIdentities = func(context.Context, access.TrustedIdentity, string) ([]access.ExternalIdentity, error) {
+			t.Errorf("list must not run for %s %s", tc.method, tc.path)
+			return nil, nil
+		}
+		res := httptest.NewRecorder()
+		identityAdminHandler(t, service).ServeHTTP(res, adminJSONRequest(tc.method, tc.path, tc.body))
+		if res.Code != tc.status {
+			t.Errorf("%s %s: want %d, got %d %s", tc.method, tc.path, tc.status, res.Code, res.Body.String())
+		}
+	}
+	res := httptest.NewRecorder()
+	identityAdminHandler(t, testAdmin()).ServeHTTP(res, adminRequest(http.MethodDelete, "/api/v1/admin/users/"+targetUserID+"/identities"))
+	if res.Header().Get("Allow") != "GET, PATCH, POST" {
+		t.Errorf("wrong Allow header: %s", res.Header().Get("Allow"))
+	}
+}
+
+func TestAdminIdentityRoutesMapServiceErrors(t *testing.T) {
+	cases := []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{access.ErrIdentitySubjectTaken, http.StatusConflict, "subject_taken"},
+		{access.ErrConflict, http.StatusConflict, "conflict"},
+		{access.ErrNotFound, http.StatusNotFound, "not_found"},
+		{access.ErrInvalidRequest, http.StatusBadRequest, "invalid_request"},
+		{access.ErrInvalidIdentity, http.StatusForbidden, "invalid_identity"},
+	}
+	for _, tc := range cases {
+		for _, action := range []struct {
+			path string
+			body string
+			stub func(*adminStub, error)
+		}{
+			{"/identities", `{"issuer":"a","subject":"b"}`, func(s *adminStub, err error) {
+				s.bindIdentity = func(context.Context, access.TrustedIdentity, access.BindExternalIdentityRequest) error { return err }
+			}},
+			{"/identity:disable", `{"issuer":"a","subject":"b"}`, func(s *adminStub, err error) {
+				s.disableIdentity = func(context.Context, access.TrustedIdentity, string, string, string) error { return err }
+			}},
+			{"/identity:enable", `{"issuer":"a","subject":"b"}`, func(s *adminStub, err error) {
+				s.enableIdentity = func(context.Context, access.TrustedIdentity, string, string, string) error { return err }
+			}},
+		} {
+			service := testAdmin()
+			action.stub(&service, tc.err)
+			res := httptest.NewRecorder()
+			identityAdminHandler(t, service).ServeHTTP(res, adminJSONRequest(http.MethodPost, "/api/v1/admin/users/"+targetUserID+action.path, action.body))
+			if res.Code != tc.status || !strings.Contains(res.Body.String(), `"error_code":"`+tc.code+`"`) {
+				t.Errorf("%s with %v: want %d %s, got %d %s", action.path, tc.err, tc.status, tc.code, res.Code, res.Body.String())
+			}
+		}
+		service := testAdmin()
+		service.listIdentities = func(context.Context, access.TrustedIdentity, string) ([]access.ExternalIdentity, error) {
+			return nil, tc.err
+		}
+		res := httptest.NewRecorder()
+		identityAdminHandler(t, service).ServeHTTP(res, adminRequest(http.MethodGet, "/api/v1/admin/users/"+targetUserID+"/identities"))
+		if res.Code != tc.status || !strings.Contains(res.Body.String(), `"error_code":"`+tc.code+`"`) {
+			t.Errorf("list with %v: want %d %s, got %d %s", tc.err, tc.status, tc.code, res.Code, res.Body.String())
 		}
 	}
 }

@@ -50,3 +50,22 @@ func buildAuthenticator(oidcEnabled, localEnabled bool, oidcIssuer string, oidcA
 		return nil, nil
 	}
 }
+
+// trustedIssuers names the issuers an administrator may bind a user to: exactly
+// the providers this deployment can actually authenticate. Deriving it here
+// rather than adding another environment variable keeps the binding allowlist
+// from drifting away from the authentication configuration, and returns nothing
+// when no provider is enabled, which leaves the capability closed (invariant 4).
+// A blank issuer from an enabled provider is skipped rather than trusted: an
+// empty string would otherwise match every bind whose issuer trims to empty,
+// though the service refuses those first.
+func trustedIssuers(oidcEnabled, localEnabled bool, oidcIssuer, localIssuer string) []string {
+	issuers := make([]string, 0, 2)
+	if oidcEnabled && oidcIssuer != "" {
+		issuers = append(issuers, oidcIssuer)
+	}
+	if localEnabled && localIssuer != "" {
+		issuers = append(issuers, localIssuer)
+	}
+	return issuers
+}
