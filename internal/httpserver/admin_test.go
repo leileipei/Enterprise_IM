@@ -36,6 +36,8 @@ type adminStub struct {
 	setPassword       func(context.Context, access.TrustedIdentity, string, string) error
 	disableCredential func(context.Context, access.TrustedIdentity, string) error
 	setStatus         func(context.Context, access.TrustedIdentity, string, string) error
+	grantRole         func(context.Context, access.TrustedIdentity, access.GrantAdminRoleRequest) (string, error)
+	revokeRole        func(context.Context, access.TrustedIdentity, string) error
 }
 
 func (s adminStub) GetManagedPerson(ctx context.Context, id access.TrustedIdentity, target string) (access.Person, error) {
@@ -66,6 +68,14 @@ func (s adminStub) SetUserStatus(ctx context.Context, id access.TrustedIdentity,
 	return s.setStatus(ctx, id, target, status)
 }
 
+func (s adminStub) GrantAdminRole(ctx context.Context, id access.TrustedIdentity, req access.GrantAdminRoleRequest) (string, error) {
+	return s.grantRole(ctx, id, req)
+}
+
+func (s adminStub) RevokeAdminRole(ctx context.Context, id access.TrustedIdentity, grantID string) error {
+	return s.revokeRole(ctx, id, grantID)
+}
+
 func verified(_ context.Context, token string) (VerifiedIdentity, error) {
 	if token != "verified-token" {
 		return VerifiedIdentity{}, errors.New("secret verifier detail")
@@ -90,6 +100,10 @@ func testAdmin() adminStub {
 			return nil
 		},
 		setStatus: func(context.Context, access.TrustedIdentity, string, string) error { return nil },
+		grantRole: func(context.Context, access.TrustedIdentity, access.GrantAdminRoleRequest) (string, error) {
+			return targetMemID, nil
+		},
+		revokeRole: func(context.Context, access.TrustedIdentity, string) error { return nil },
 	}
 }
 
@@ -569,6 +583,121 @@ func TestAdminSetUserStatusMapsServiceErrors(t *testing.T) {
 		handler.ServeHTTP(res, adminJSONRequest(http.MethodPatch, "/api/v1/admin/users/"+targetUserID, `{"status":"frozen"}`))
 		if res.Code != tc.status || !strings.Contains(res.Body.String(), `"error_code":"`+tc.code+`"`) {
 			t.Fatalf("error %v: %d %s", tc.serviceError, res.Code, res.Body.String())
+		}
+	}
+}
+
+const grantID = "88888888-8888-4888-8888-888888888888"
+
+func TestAdminGrantRoleUsesVerifiedIdentity(t *testing.T) {
+	service := testAdmin()
+	service.grantRole = func(_ context.Context, id access.TrustedIdentity, req access.GrantAdminRoleRequest) (string, error) {
+		if id != (access.TrustedIdentity{TenantID: tenantID, UserID: actorID, ActingMembershipID: actingID}) {
+			t.Fatalf("wrong identity: %+v", id)
+		}
+		if req.MembershipID != targetMemID || req.Role != "organization_admin" || req.ScopeOrganizationID != createUserOrgID {
+			t.Fatalf("wrong request: %+v", req)
+		}
+		return grantID, nil
+	}
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"membership_id":"` + targetMemID + `","role":"organization_admin","scope_organization_id":"` + createUserOrgID + `"}`
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, adminJSONRequest(http.MethodPost, "/api/v1/admin/grants", body))
+	if res.Code != http.StatusCreated || !strings.Contains(res.Body.String(), `"id":"`+grantID+`"`) {
+		t.Fatalf("grant response: %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestAdminGrantRoleRejectsInvalidRequest(t *testing.T) {
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), testAdmin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{``, `not json`} {
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, adminJSONRequest(http.MethodPost, "/api/v1/admin/grants", body))
+		if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), `"error_code":"invalid_request"`) {
+			t.Fatalf("invalid grant body %q: %d %s", body, res.Code, res.Body.String())
+		}
+	}
+}
+
+func TestAdminGrantRoleMapsServiceErrors(t *testing.T) {
+	cases := []struct {
+		serviceError error
+		status       int
+		code         string
+	}{
+		{access.ErrInvalidIdentity, http.StatusForbidden, "invalid_identity"},
+		{access.ErrNotFound, http.StatusNotFound, "not_found"},
+		{access.ErrInvalidRequest, http.StatusBadRequest, "invalid_request"},
+		{access.ErrConflict, http.StatusConflict, "conflict"},
+	}
+	for _, tc := range cases {
+		service := testAdmin()
+		service.grantRole = func(context.Context, access.TrustedIdentity, access.GrantAdminRoleRequest) (string, error) {
+			return "", tc.serviceError
+		}
+		handler, err := HandlerWithAdmin(nil, authFunc(verified), service)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := `{"membership_id":"` + targetMemID + `","role":"group_admin"}`
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, adminJSONRequest(http.MethodPost, "/api/v1/admin/grants", body))
+		if res.Code != tc.status || !strings.Contains(res.Body.String(), `"error_code":"`+tc.code+`"`) {
+			t.Fatalf("error %v: %d %s", tc.serviceError, res.Code, res.Body.String())
+		}
+	}
+}
+
+func TestAdminRevokeGrantUsesVerifiedIdentity(t *testing.T) {
+	service := testAdmin()
+	service.revokeRole = func(_ context.Context, id access.TrustedIdentity, target string) error {
+		if id.TenantID != tenantID || id.UserID != actorID || id.ActingMembershipID != actingID || target != grantID {
+			t.Fatalf("wrong service input: %+v %s", id, target)
+		}
+		return nil
+	}
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, adminRequest(http.MethodPost, "/api/v1/admin/grants/"+grantID+":revoke"))
+	if res.Code != http.StatusNoContent || res.Body.Len() != 0 {
+		t.Fatalf("revoke response: %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestAdminRevokeGrantRejectsBadPathsAndMethods(t *testing.T) {
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), testAdmin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		method, path, body string
+		status             int
+	}{
+		{http.MethodPost, "/api/v1/admin/grants/" + grantID, "", http.StatusNotFound},
+		{http.MethodPost, "/api/v1/admin/grants/not-a-uuid:revoke", "", http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/admin/grants/" + grantID + ":revoke", `{}`, http.StatusBadRequest},
+		{http.MethodGet, "/api/v1/admin/grants/" + grantID + ":revoke", "", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/api/v1/admin/grants", "", http.StatusMethodNotAllowed},
+	}
+	for _, tc := range cases {
+		req := adminRequest(tc.method, tc.path)
+		if tc.body != "" {
+			req.Body = io.NopCloser(strings.NewReader(tc.body))
+		}
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if res.Code != tc.status {
+			t.Fatalf("%s %s: got %d want %d", tc.method, tc.path, res.Code, tc.status)
 		}
 	}
 }
