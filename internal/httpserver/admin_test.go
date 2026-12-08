@@ -15,11 +15,12 @@ import (
 )
 
 const (
-	tenantID     = "11111111-1111-4111-8111-111111111111"
-	actorID      = "22222222-2222-4222-8222-222222222222"
-	actingID     = "33333333-3333-4333-8333-333333333333"
-	targetUserID = "44444444-4444-4444-8444-444444444444"
-	targetMemID  = "55555555-5555-4555-8555-555555555555"
+	tenantID      = "11111111-1111-4111-8111-111111111111"
+	actorID       = "22222222-2222-4222-8222-222222222222"
+	actingID      = "33333333-3333-4333-8333-333333333333"
+	targetUserID  = "44444444-4444-4444-8444-444444444444"
+	targetMemID   = "55555555-5555-4555-8555-555555555555"
+	assignedMemID = "77777777-7777-4777-8777-777777777777"
 )
 
 type authFunc func(context.Context, string) (VerifiedIdentity, error)
@@ -31,6 +32,7 @@ func (f authFunc) Authenticate(ctx context.Context, token string) (VerifiedIdent
 type adminStub struct {
 	get               func(context.Context, access.TrustedIdentity, string) (access.Person, error)
 	end               func(context.Context, access.TrustedIdentity, string) error
+	assign            func(context.Context, access.TrustedIdentity, access.AssignMembershipRequest) (string, error)
 	search            func(context.Context, access.TrustedIdentity, string, int) (access.SearchPage, error)
 	createUser        func(context.Context, access.TrustedIdentity, access.CreateUserRequest) (string, error)
 	setPassword       func(context.Context, access.TrustedIdentity, string, string) error
@@ -46,6 +48,10 @@ func (s adminStub) GetManagedPerson(ctx context.Context, id access.TrustedIdenti
 
 func (s adminStub) EndMembership(ctx context.Context, id access.TrustedIdentity, target string) error {
 	return s.end(ctx, id, target)
+}
+
+func (s adminStub) AssignMembership(ctx context.Context, id access.TrustedIdentity, req access.AssignMembershipRequest) (string, error) {
+	return s.assign(ctx, id, req)
 }
 
 func (s adminStub) SearchManagedPeople(ctx context.Context, id access.TrustedIdentity, query string, limit int) (access.SearchPage, error) {
@@ -89,6 +95,9 @@ func testAdmin() adminStub {
 			return access.Person{ID: targetUserID, DisplayName: "目标用户", Memberships: []access.Membership{{ID: targetMemID, OrganizationID: tenantID, OrganizationName: "总部", Departments: []access.Department{{ID: actingID, Name: "信息中心"}}}}}, nil
 		},
 		end: func(context.Context, access.TrustedIdentity, string) error { return nil },
+		assign: func(context.Context, access.TrustedIdentity, access.AssignMembershipRequest) (string, error) {
+			return assignedMemID, nil
+		},
 		search: func(context.Context, access.TrustedIdentity, string, int) (access.SearchPage, error) {
 			return access.SearchPage{People: []access.SearchPerson{}}, nil
 		},
@@ -698,6 +707,86 @@ func TestAdminRevokeGrantRejectsBadPathsAndMethods(t *testing.T) {
 		handler.ServeHTTP(res, req)
 		if res.Code != tc.status {
 			t.Fatalf("%s %s: got %d want %d", tc.method, tc.path, res.Code, tc.status)
+		}
+	}
+}
+
+func TestAdminAssignMembershipUsesVerifiedIdentity(t *testing.T) {
+	service := testAdmin()
+	service.assign = func(_ context.Context, id access.TrustedIdentity, req access.AssignMembershipRequest) (string, error) {
+		if id != (access.TrustedIdentity{TenantID: tenantID, UserID: actorID, ActingMembershipID: actingID}) {
+			t.Fatalf("wrong identity: %+v", id)
+		}
+		if req.UserID != targetUserID || req.OrganizationID != createUserOrgID || req.Title != "兼职" || req.EffectiveTo == nil {
+			t.Fatalf("wrong request: %+v", req)
+		}
+		return assignedMemID, nil
+	}
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"user_id":"` + targetUserID + `","organization_id":"` + createUserOrgID + `","title":"兼职","effective_to":"2027-01-01T00:00:00Z"}`
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, adminJSONRequest(http.MethodPost, "/api/v1/admin/memberships", body))
+	if res.Code != http.StatusCreated || !strings.Contains(res.Body.String(), `"id":"`+assignedMemID+`"`) {
+		t.Fatalf("assign response: %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestAdminAssignMembershipRejectsInvalidRequest(t *testing.T) {
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), testAdmin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{``, `not json`} {
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, adminJSONRequest(http.MethodPost, "/api/v1/admin/memberships", body))
+		if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), `"error_code":"invalid_request"`) {
+			t.Fatalf("invalid assign body %q: %d %s", body, res.Code, res.Body.String())
+		}
+	}
+}
+
+func TestAdminAssignMembershipMapsServiceErrors(t *testing.T) {
+	cases := []struct {
+		serviceError error
+		status       int
+		code         string
+	}{
+		{access.ErrInvalidIdentity, http.StatusForbidden, "invalid_identity"},
+		{access.ErrNotFound, http.StatusNotFound, "not_found"},
+		{access.ErrInvalidRequest, http.StatusBadRequest, "invalid_request"},
+		{access.ErrConflict, http.StatusConflict, "conflict"},
+	}
+	for _, tc := range cases {
+		service := testAdmin()
+		service.assign = func(context.Context, access.TrustedIdentity, access.AssignMembershipRequest) (string, error) {
+			return "", tc.serviceError
+		}
+		handler, err := HandlerWithAdmin(nil, authFunc(verified), service)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := `{"user_id":"` + targetUserID + `","organization_id":"` + createUserOrgID + `"}`
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, adminJSONRequest(http.MethodPost, "/api/v1/admin/memberships", body))
+		if res.Code != tc.status || !strings.Contains(res.Body.String(), `"error_code":"`+tc.code+`"`) {
+			t.Fatalf("error %v: %d %s", tc.serviceError, res.Code, res.Body.String())
+		}
+	}
+}
+
+func TestAdminAssignMembershipRejectsBadMethods(t *testing.T) {
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), testAdmin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete, http.MethodPatch} {
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, adminRequest(method, "/api/v1/admin/memberships"))
+		if res.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s /api/v1/admin/memberships: got %d want 405", method, res.Code)
 		}
 	}
 }
