@@ -44,6 +44,7 @@ type AdminService interface {
 	EndMembership(context.Context, access.TrustedIdentity, string) error
 	AssignMembership(context.Context, access.TrustedIdentity, access.AssignMembershipRequest) (string, error)
 	AssignDepartment(context.Context, access.TrustedIdentity, access.AssignDepartmentRequest) (string, error)
+	EndDepartmentAssignment(context.Context, access.TrustedIdentity, string) error
 	CreateUser(context.Context, access.TrustedIdentity, access.CreateUserRequest) (string, error)
 	SetUserPassword(context.Context, access.TrustedIdentity, string, string) error
 	DisableUserCredential(context.Context, access.TrustedIdentity, string) error
@@ -122,6 +123,13 @@ func HandlerWithAdmin(database Pinger, authenticator Authenticator, admin AdminS
 				return
 			}
 			assignAdminDepartment(w, r, identity, admin)
+		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/departments/"):
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", http.MethodPost)
+				rejectAdmin(w, r, http.StatusMethodNotAllowed, "method_not_allowed")
+				return
+			}
+			endAdminDepartment(w, r, identity, admin)
 		case r.URL.Path == "/api/v1/admin/grants":
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", http.MethodPost)
@@ -279,6 +287,36 @@ func endAdminMembership(w http.ResponseWriter, r *http.Request, identity access.
 		return
 	}
 	if err := admin.EndMembership(r.Context(), identity, target); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// endAdminDepartment closes a department assignment without touching the parent
+// organization membership. Leaving an organization remains a separate operation.
+func endAdminDepartment(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService) {
+	segment := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/departments/")
+	if strings.Contains(segment, "/") {
+		rejectAdmin(w, r, http.StatusNotFound, "not_found")
+		return
+	}
+	if !strings.HasSuffix(segment, ":end") {
+		rejectAdmin(w, r, http.StatusNotFound, "not_found")
+		return
+	}
+	target := strings.TrimSuffix(segment, ":end")
+	if !validUUID(target) {
+		rejectAdmin(w, r, http.StatusBadRequest, "invalid_id")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1))
+	if err != nil || len(body) != 0 {
+		rejectAdmin(w, r, http.StatusBadRequest, "unexpected_body")
+		return
+	}
+	if err := admin.EndDepartmentAssignment(r.Context(), identity, target); err != nil {
 		writeServiceError(w, err)
 		return
 	}
