@@ -43,6 +43,7 @@ type AdminService interface {
 	SearchManagedPeople(context.Context, access.TrustedIdentity, string, int) (access.SearchPage, error)
 	EndMembership(context.Context, access.TrustedIdentity, string) error
 	AssignMembership(context.Context, access.TrustedIdentity, access.AssignMembershipRequest) (string, error)
+	AssignDepartment(context.Context, access.TrustedIdentity, access.AssignDepartmentRequest) (string, error)
 	CreateUser(context.Context, access.TrustedIdentity, access.CreateUserRequest) (string, error)
 	SetUserPassword(context.Context, access.TrustedIdentity, string, string) error
 	DisableUserCredential(context.Context, access.TrustedIdentity, string) error
@@ -114,6 +115,13 @@ func HandlerWithAdmin(database Pinger, authenticator Authenticator, admin AdminS
 				return
 			}
 			endAdminMembership(w, r, identity, admin)
+		case r.URL.Path == "/api/v1/admin/departments":
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", http.MethodPost)
+				rejectAdmin(w, r, http.StatusMethodNotAllowed, "method_not_allowed")
+				return
+			}
+			assignAdminDepartment(w, r, identity, admin)
 		case r.URL.Path == "/api/v1/admin/grants":
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", http.MethodPost)
@@ -219,6 +227,35 @@ func assignAdminMembership(w http.ResponseWriter, r *http.Request, identity acce
 	writeAdminJSON(w, http.StatusCreated, struct {
 		ID string `json:"id"`
 	}{ID: membershipID})
+}
+
+// assignAdminDepartmentRequest is the wire shape for attaching a department to an
+// existing organization membership. The acting administrator's tenant and identity
+// come from the verified token; effective_to is an optional RFC3339 timestamp that
+// must fall inside the parent membership's interval.
+type assignAdminDepartmentRequest struct {
+	MembershipID string     `json:"membership_id"`
+	DepartmentID string     `json:"department_id"`
+	EffectiveTo  *time.Time `json:"effective_to"`
+}
+
+func assignAdminDepartment(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService) {
+	var req assignAdminDepartmentRequest
+	if !readJSONBody(w, r, &req) {
+		return
+	}
+	userDepartmentID, err := admin.AssignDepartment(r.Context(), identity, access.AssignDepartmentRequest{
+		MembershipID: req.MembershipID,
+		DepartmentID: req.DepartmentID,
+		EffectiveTo:  req.EffectiveTo,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeAdminJSON(w, http.StatusCreated, struct {
+		ID string `json:"id"`
+	}{ID: userDepartmentID})
 }
 
 func endAdminMembership(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService) {
