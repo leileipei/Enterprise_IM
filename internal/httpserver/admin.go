@@ -47,6 +47,7 @@ type AdminService interface {
 	EndDepartmentAssignment(context.Context, access.TrustedIdentity, string) error
 	CreateDepartment(context.Context, access.TrustedIdentity, access.CreateDepartmentRequest) (string, error)
 	DisableDepartment(context.Context, access.TrustedIdentity, string) error
+	EnableDepartment(context.Context, access.TrustedIdentity, string) error
 	CreateUser(context.Context, access.TrustedIdentity, access.CreateUserRequest) (string, error)
 	SetUserPassword(context.Context, access.TrustedIdentity, string, string) error
 	DisableUserCredential(context.Context, access.TrustedIdentity, string) error
@@ -318,6 +319,8 @@ func adminDepartmentAction(w http.ResponseWriter, r *http.Request, identity acce
 		target, action = strings.TrimSuffix(segment, ":end"), "end"
 	case strings.HasSuffix(segment, ":disable"):
 		target, action = strings.TrimSuffix(segment, ":disable"), "disable"
+	case strings.HasSuffix(segment, ":enable"):
+		target, action = strings.TrimSuffix(segment, ":enable"), "enable"
 	default:
 		rejectAdmin(w, r, http.StatusNotFound, "not_found")
 		return
@@ -338,6 +341,8 @@ func adminDepartmentAction(w http.ResponseWriter, r *http.Request, identity acce
 		err = admin.EndDepartmentAssignment(r.Context(), identity, target)
 	case "disable":
 		err = admin.DisableDepartment(r.Context(), identity, target)
+	case "enable":
+		err = admin.EnableDepartment(r.Context(), identity, target)
 	}
 	if err != nil {
 		writeServiceError(w, err)

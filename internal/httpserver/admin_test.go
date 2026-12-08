@@ -38,6 +38,7 @@ type adminStub struct {
 	endDepartment     func(context.Context, access.TrustedIdentity, string) error
 	createDepartment  func(context.Context, access.TrustedIdentity, access.CreateDepartmentRequest) (string, error)
 	disableDepartment func(context.Context, access.TrustedIdentity, string) error
+	enableDepartment  func(context.Context, access.TrustedIdentity, string) error
 	search            func(context.Context, access.TrustedIdentity, string, int) (access.SearchPage, error)
 	createUser        func(context.Context, access.TrustedIdentity, access.CreateUserRequest) (string, error)
 	setPassword       func(context.Context, access.TrustedIdentity, string, string) error
@@ -73,6 +74,10 @@ func (s adminStub) CreateDepartment(ctx context.Context, id access.TrustedIdenti
 
 func (s adminStub) DisableDepartment(ctx context.Context, id access.TrustedIdentity, target string) error {
 	return s.disableDepartment(ctx, id, target)
+}
+
+func (s adminStub) EnableDepartment(ctx context.Context, id access.TrustedIdentity, target string) error {
+	return s.enableDepartment(ctx, id, target)
 }
 
 func (s adminStub) SearchManagedPeople(ctx context.Context, id access.TrustedIdentity, query string, limit int) (access.SearchPage, error) {
@@ -127,6 +132,7 @@ func testAdmin() adminStub {
 			return assignedDeptID, nil
 		},
 		disableDepartment: func(context.Context, access.TrustedIdentity, string) error { return nil },
+		enableDepartment:  func(context.Context, access.TrustedIdentity, string) error { return nil },
 		search: func(context.Context, access.TrustedIdentity, string, int) (access.SearchPage, error) {
 			return access.SearchPage{People: []access.SearchPerson{}}, nil
 		},
@@ -1225,6 +1231,92 @@ func TestAdminDisableDepartmentRejectsBadMethods(t *testing.T) {
 		handler.ServeHTTP(res, adminRequest(method, "/api/v1/admin/departments/"+assignedDeptID+":disable"))
 		if res.Code != http.StatusMethodNotAllowed || res.Header().Get("Allow") != http.MethodPost {
 			t.Fatalf("%s disable: got %d allow=%q want 405 POST", method, res.Code, res.Header().Get("Allow"))
+		}
+	}
+}
+
+func TestAdminEnableDepartmentUsesVerifiedIdentity(t *testing.T) {
+	service := testAdmin()
+	service.enableDepartment = func(_ context.Context, id access.TrustedIdentity, target string) error {
+		if id.TenantID != tenantID || id.UserID != actorID || id.ActingMembershipID != actingID || target != assignedDeptID {
+			t.Fatalf("wrong service input: %+v %s", id, target)
+		}
+		return nil
+	}
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, adminRequest(http.MethodPost, "/api/v1/admin/departments/"+assignedDeptID+":enable"))
+	if res.Code != http.StatusNoContent || res.Body.Len() != 0 {
+		t.Fatalf("unexpected response: %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestAdminEnableDepartmentRejectsInvalidTargetsAndBody(t *testing.T) {
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), testAdmin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := []struct {
+		method, path, body string
+		status             int
+	}{
+		{http.MethodPost, "/api/v1/admin/departments/not-a-uuid:enable", "", http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/admin/departments/" + assignedDeptID, "", http.StatusNotFound},
+		{http.MethodPost, "/api/v1/admin/departments/" + assignedDeptID + ":restore", "", http.StatusNotFound},
+		{http.MethodPost, "/api/v1/admin/departments/" + assignedDeptID + ":enable/extra", "", http.StatusNotFound},
+		{http.MethodPost, "/api/v1/admin/departments/" + assignedDeptID + ":enable", `{}`, http.StatusBadRequest},
+	}
+	for _, req := range requests {
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, adminJSONRequest(req.method, req.path, req.body))
+		if res.Code != req.status {
+			t.Fatalf("%s %s: got %d %s want %d", req.method, req.path, res.Code, res.Body.String(), req.status)
+		}
+	}
+}
+
+func TestAdminEnableDepartmentMapsServiceErrors(t *testing.T) {
+	cases := []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{access.ErrInvalidIdentity, http.StatusForbidden, "invalid_identity"},
+		{access.ErrNotFound, http.StatusNotFound, "not_found"},
+		{access.ErrConflict, http.StatusConflict, "conflict"},
+		{errors.New("database down"), http.StatusServiceUnavailable, "unavailable"},
+	}
+	for _, tc := range cases {
+		service := testAdmin()
+		service.enableDepartment = func(context.Context, access.TrustedIdentity, string) error { return tc.err }
+		handler, err := HandlerWithAdmin(nil, authFunc(verified), service)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, adminRequest(http.MethodPost, "/api/v1/admin/departments/"+assignedDeptID+":enable"))
+		if res.Code != tc.status || !strings.Contains(res.Body.String(), `"error_code":"`+tc.code+`"`) {
+			t.Fatalf("%v: got %d %s want %d %s", tc.err, res.Code, res.Body.String(), tc.status, tc.code)
+		}
+		if strings.Contains(res.Body.String(), "database down") {
+			t.Fatal("internal error detail leaked")
+		}
+	}
+}
+
+func TestAdminEnableDepartmentRejectsBadMethods(t *testing.T) {
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), testAdmin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete, http.MethodPatch} {
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, adminRequest(method, "/api/v1/admin/departments/"+assignedDeptID+":enable"))
+		if res.Code != http.StatusMethodNotAllowed || res.Header().Get("Allow") != http.MethodPost {
+			t.Fatalf("%s enable: got %d allow=%q want 405 POST", method, res.Code, res.Header().Get("Allow"))
 		}
 	}
 }
