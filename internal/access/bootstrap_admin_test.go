@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/leileipei/Enterprise_IM/internal/access"
+	"github.com/leileipei/Enterprise_IM/internal/credential"
 )
 
 const (
@@ -466,5 +467,171 @@ func TestBootstrapGroupAdminScopesEverythingToTenantB(t *testing.T) {
 	// A grant in tenantB does not make tenantA bootstrapped.
 	if _, err := svc.BootstrapGroupAdmin(context.Background(), bootstrapRequest()); err != nil {
 		t.Fatalf("tenantA still bootstrappable: %v", err)
+	}
+}
+
+// TestBootstrapGroupAdminSeedsInitialCredential covers the optional half of the
+// bootstrap: with an InitialPassword the run must leave the new administrator able
+// to authenticate locally, and exactly one credential row.
+func TestBootstrapGroupAdminSeedsInitialCredential(t *testing.T) {
+	conn := testDB(t)
+	seedAccess(t, conn)
+	applyCredentialMigration(t, conn)
+	svc := credentialService(conn)
+	before := bootstrapRowCount(t, conn, tenantA)
+
+	req := bootstrapRequest()
+	req.InitialPassword = strongPassword
+	result, err := svc.BootstrapGroupAdmin(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.CredentialSet {
+		t.Fatal("CredentialSet is false although a password was supplied")
+	}
+	// The credential rides along with the three rows the plain bootstrap writes.
+	if got := bootstrapRowCount(t, conn, tenantA); got != before+3 {
+		t.Fatalf("identity rows: got %d want %d", got, before+3)
+	}
+
+	var credentials int
+	if err := conn.QueryRow(context.Background(),
+		"SELECT count(*) FROM user_credentials WHERE tenant_id=$1 AND user_id=$2",
+		tenantA, result.UserID).Scan(&credentials); err != nil {
+		t.Fatal(err)
+	}
+	if credentials != 1 {
+		t.Fatalf("credential rows: got %d want 1", credentials)
+	}
+
+	hash, status, failed, locked, updated := storedCredential(t, conn, result.UserID)
+	if status != "active" || failed != 0 || locked != nil || !updated.Equal(fixedTime) {
+		t.Fatalf("credential state: status=%q failed=%d locked=%v updated=%v", status, failed, locked, updated)
+	}
+	// The stored digest must be the one the operator's password produces, and it
+	// must be scoped to the tenant the bootstrap ran in.
+	match, err := credential.VerifyPassword(strongPassword, hash)
+	if err != nil || !match {
+		t.Fatalf("stored digest does not verify the supplied password: match=%v err=%v", match, err)
+	}
+	var tenantID string
+	if err := conn.QueryRow(context.Background(),
+		"SELECT tenant_id::text FROM user_credentials WHERE user_id=$1", result.UserID).Scan(&tenantID); err != nil {
+		t.Fatal(err)
+	}
+	if tenantID != tenantA {
+		t.Fatalf("credential tenant: got %q want %q", tenantID, tenantA)
+	}
+}
+
+// TestBootstrapGroupAdminSeedsWithoutExtraAuditRow pins the audit shape: the
+// credential is part of the bootstrap action, so the run writes the single
+// bootstrap_admin row and nothing else.
+func TestBootstrapGroupAdminSeedsWithoutExtraAuditRow(t *testing.T) {
+	conn := testDB(t)
+	seedAccess(t, conn)
+	applyCredentialMigration(t, conn)
+	svc := credentialService(conn)
+
+	req := bootstrapRequest()
+	req.InitialPassword = otherPassword
+	result, err := svc.BootstrapGroupAdmin(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := auditCount(t, conn, "bootstrap_admin", "allow"); got != 1 {
+		t.Fatalf("bootstrap audits: got %d want 1", got)
+	}
+	if got := auditCount(t, conn, "credential_set", "allow"); got != 0 {
+		t.Fatalf("credential audits: got %d want 0", got)
+	}
+	var total int
+	if err := conn.QueryRow(context.Background(),
+		"SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND actor_user_id=$2",
+		tenantA, result.UserID).Scan(&total); err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 {
+		t.Fatalf("audit rows for the created administrator: got %d want 1", total)
+	}
+}
+
+// TestBootstrapGroupAdminRollsBackCredentialWhenAuditFails is the invariant-1
+// proof for the new path: a failed audit must take the credential down with the
+// user, the membership, and the grant. Leaving the credential behind would strand
+// an account the operator believes was created.
+func TestBootstrapGroupAdminRollsBackCredentialWhenAuditFails(t *testing.T) {
+	conn := testDB(t)
+	seedAccess(t, conn)
+	applyCredentialMigration(t, conn)
+	run(t, conn, "ALTER TABLE audit_events ADD CONSTRAINT reject_boot_cred_audit CHECK (action <> 'bootstrap_admin') NOT VALID")
+	svc := credentialService(conn)
+	before := bootstrapRowCount(t, conn, tenantA)
+
+	req := bootstrapRequest()
+	req.InitialPassword = strongPassword
+	if _, err := svc.BootstrapGroupAdmin(context.Background(), req); !errors.Is(err, access.ErrAuditUnavailable) {
+		t.Fatalf("audit failure: want ErrAuditUnavailable, got %v", err)
+	}
+	if got := bootstrapRowCount(t, conn, tenantA); got != before {
+		t.Fatalf("identity rows changed: got %d want %d", got, before)
+	}
+	var credentials int
+	if err := conn.QueryRow(context.Background(),
+		"SELECT count(*) FROM user_credentials WHERE tenant_id=$1", tenantA).Scan(&credentials); err != nil {
+		t.Fatal(err)
+	}
+	if credentials != 0 {
+		t.Fatalf("credentials committed without the audit record: got %d want 0", credentials)
+	}
+}
+
+// TestBootstrapGroupAdminRejectsShortInitialPassword checks the storage-layer floor
+// is enforced before anything is written.
+func TestBootstrapGroupAdminRejectsShortInitialPassword(t *testing.T) {
+	conn := testDB(t)
+	seedAccess(t, conn)
+	applyCredentialMigration(t, conn)
+	svc := credentialService(conn)
+	before := bootstrapRowCount(t, conn, tenantA)
+
+	req := bootstrapRequest()
+	req.InitialPassword = tooShortPassword
+	if _, err := svc.BootstrapGroupAdmin(context.Background(), req); !errors.Is(err, access.ErrPasswordTooShort) {
+		t.Fatalf("short password: want ErrPasswordTooShort, got %v", err)
+	}
+	if got := bootstrapRowCount(t, conn, tenantA); got != before {
+		t.Fatalf("rows changed: got %d want %d", got, before)
+	}
+	if got := auditCount(t, conn, "bootstrap_admin", "allow"); got != 0 {
+		t.Fatalf("allow audits: got %d want 0", got)
+	}
+}
+
+// TestBootstrapGroupAdminDoesNotTrimTheInitialPassword guards the one field in the
+// request that is deliberately left alone: trimming would silently change the
+// secret the operator typed.
+func TestBootstrapGroupAdminDoesNotTrimTheInitialPassword(t *testing.T) {
+	conn := testDB(t)
+	seedAccess(t, conn)
+	applyCredentialMigration(t, conn)
+	svc := credentialService(conn)
+
+	const padded = "  " + strongPassword + "  "
+	req := bootstrapRequest()
+	req.GlobalEmployeeNo = "BOOT04"
+	req.InitialPassword = padded
+	result, err := svc.BootstrapGroupAdmin(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, _, _, _, _ := storedCredential(t, conn, result.UserID)
+	trimmed, err := credential.VerifyPassword(strongPassword, hash)
+	if err != nil || trimmed {
+		t.Fatalf("stored digest matches the trimmed password: trimmed=%v err=%v", trimmed, err)
+	}
+	exact, err := credential.VerifyPassword(padded, hash)
+	if err != nil || !exact {
+		t.Fatalf("stored digest does not match the password as typed: match=%v err=%v", exact, err)
 	}
 }
