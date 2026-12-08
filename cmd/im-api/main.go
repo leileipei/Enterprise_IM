@@ -218,6 +218,13 @@ func runAPI(parent context.Context, getenv func(string) string, logger *slog.Log
 			logger.Error("admin API unavailable")
 			return errors.New("api startup unavailable")
 		}
+		// Installed after HandlerWithAdmin so it sits outside it and claims
+		// /api/v1/admin/policy/** before the admin dispatcher can 404 them.
+		handler, err = httpserver.HandlerWithAdminPolicy(handler, authenticator, policystore.Service{DB: pool})
+		if err != nil {
+			logger.Error("policy management API unavailable")
+			return errors.New("api startup unavailable")
+		}
 		handler, err = httpserver.HandlerWithRetentionPolicy(handler, authenticator, access.Service{DB: pool})
 		if err != nil {
 			logger.Error("retention policy API unavailable")
