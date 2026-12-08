@@ -46,6 +46,8 @@ type AdminService interface {
 	SetUserPassword(context.Context, access.TrustedIdentity, string, string) error
 	DisableUserCredential(context.Context, access.TrustedIdentity, string) error
 	SetUserStatus(context.Context, access.TrustedIdentity, string, string) error
+	GrantAdminRole(context.Context, access.TrustedIdentity, access.GrantAdminRoleRequest) (string, error)
+	RevokeAdminRole(context.Context, access.TrustedIdentity, string) error
 }
 
 // HandlerWithAdmin installs management routes only when both dependencies are
@@ -104,6 +106,20 @@ func HandlerWithAdmin(database Pinger, authenticator Authenticator, admin AdminS
 				return
 			}
 			endAdminMembership(w, r, identity, admin)
+		case r.URL.Path == "/api/v1/admin/grants":
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", http.MethodPost)
+				rejectAdmin(w, r, http.StatusMethodNotAllowed, "method_not_allowed")
+				return
+			}
+			grantAdminRole(w, r, identity, admin)
+		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/grants/"):
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", http.MethodPost)
+				rejectAdmin(w, r, http.StatusMethodNotAllowed, "method_not_allowed")
+				return
+			}
+			revokeAdminGrant(w, r, identity, admin)
 		default:
 			rejectAdmin(w, r, http.StatusNotFound, "not_found")
 		}
@@ -188,6 +204,57 @@ func endAdminMembership(w http.ResponseWriter, r *http.Request, identity access.
 		return
 	}
 	if err := admin.EndMembership(r.Context(), identity, target); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// grantAdminRoleRequest is the wire shape for creating an administrator grant.
+// The acting administrator's tenant and identity come from the verified token.
+type grantAdminRoleRequest struct {
+	MembershipID        string `json:"membership_id"`
+	Role                string `json:"role"`
+	ScopeOrganizationID string `json:"scope_organization_id"`
+}
+
+func grantAdminRole(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService) {
+	var req grantAdminRoleRequest
+	if !readJSONBody(w, r, &req) {
+		return
+	}
+	grantID, err := admin.GrantAdminRole(r.Context(), identity, access.GrantAdminRoleRequest{
+		MembershipID:        req.MembershipID,
+		Role:                req.Role,
+		ScopeOrganizationID: req.ScopeOrganizationID,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeAdminJSON(w, http.StatusCreated, struct {
+		ID string `json:"id"`
+	}{ID: grantID})
+}
+
+func revokeAdminGrant(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService) {
+	segment := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/grants/")
+	if !strings.HasSuffix(segment, ":revoke") {
+		rejectAdmin(w, r, http.StatusNotFound, "not_found")
+		return
+	}
+	target := strings.TrimSuffix(segment, ":revoke")
+	if !validUUID(target) {
+		rejectAdmin(w, r, http.StatusBadRequest, "invalid_id")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1))
+	if err != nil || len(body) != 0 {
+		rejectAdmin(w, r, http.StatusBadRequest, "unexpected_body")
+		return
+	}
+	if err := admin.RevokeAdminRole(r.Context(), identity, target); err != nil {
 		writeServiceError(w, err)
 		return
 	}
