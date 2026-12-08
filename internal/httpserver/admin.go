@@ -45,6 +45,7 @@ type AdminService interface {
 	AssignMembership(context.Context, access.TrustedIdentity, access.AssignMembershipRequest) (string, error)
 	AssignDepartment(context.Context, access.TrustedIdentity, access.AssignDepartmentRequest) (string, error)
 	EndDepartmentAssignment(context.Context, access.TrustedIdentity, string) error
+	CreateDepartment(context.Context, access.TrustedIdentity, access.CreateDepartmentRequest) (string, error)
 	CreateUser(context.Context, access.TrustedIdentity, access.CreateUserRequest) (string, error)
 	SetUserPassword(context.Context, access.TrustedIdentity, string, string) error
 	DisableUserCredential(context.Context, access.TrustedIdentity, string) error
@@ -130,6 +131,13 @@ func HandlerWithAdmin(database Pinger, authenticator Authenticator, admin AdminS
 				return
 			}
 			endAdminDepartment(w, r, identity, admin)
+		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/organizations/"):
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", http.MethodPost)
+				rejectAdmin(w, r, http.StatusMethodNotAllowed, "method_not_allowed")
+				return
+			}
+			createAdminDepartment(w, r, identity, admin)
 		case r.URL.Path == "/api/v1/admin/grants":
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", http.MethodPost)
@@ -322,6 +330,48 @@ func endAdminDepartment(w http.ResponseWriter, r *http.Request, identity access.
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// createAdminDepartmentRequest is the wire shape for creating a department. The
+// acting administrator's tenant and identity come from the verified token, and
+// the organization comes from the path; only the descriptor is read from the body.
+type createAdminDepartmentRequest struct {
+	Code     string `json:"code"`
+	Name     string `json:"name"`
+	ParentID string `json:"parent_id"`
+}
+
+// createAdminDepartment creates a department inside the organization named by the
+// path. Attaching an existing department to a membership remains
+// POST /api/v1/admin/departments; the two operations are deliberately separate.
+func createAdminDepartment(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService) {
+	organizationID, action, found := strings.Cut(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/organizations/"), "/")
+	if !found || !validUUID(organizationID) || action != "departments" {
+		rejectAdmin(w, r, http.StatusNotFound, "not_found")
+		return
+	}
+	var req createAdminDepartmentRequest
+	if !readJSONBody(w, r, &req) {
+		return
+	}
+	parentID := strings.TrimSpace(req.ParentID)
+	if parentID != "" && !validUUID(parentID) {
+		rejectAdmin(w, r, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	departmentID, err := admin.CreateDepartment(r.Context(), identity, access.CreateDepartmentRequest{
+		OrganizationID: organizationID,
+		Code:           req.Code,
+		Name:           req.Name,
+		ParentID:       parentID,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeAdminJSON(w, http.StatusCreated, struct {
+		ID string `json:"id"`
+	}{ID: departmentID})
 }
 
 // grantAdminRoleRequest is the wire shape for creating an administrator grant.
@@ -564,6 +614,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeAdminError(w, http.StatusBadRequest, "password_too_short")
 	case errors.Is(err, access.ErrEmployeeNoTaken):
 		writeAdminError(w, http.StatusConflict, "employee_no_taken")
+	case errors.Is(err, access.ErrDepartmentCodeTaken):
+		writeAdminError(w, http.StatusConflict, "department_code_taken")
 	default:
 		slog.Error("admin service unavailable", "error", err)
 		writeAdminError(w, http.StatusServiceUnavailable, "unavailable")
