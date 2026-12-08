@@ -88,3 +88,34 @@ func TestBuildAuthenticatorRejectsMisconfiguration(t *testing.T) {
 		}
 	}
 }
+
+func TestTrustedIssuersFollowsEnabledProviders(t *testing.T) {
+	const oidcIss = "https://sso.example.test/group"
+	const localIss = "https://im.example.test/local"
+
+	cases := []struct {
+		name                      string
+		oidcEnabled, localEnabled bool
+		oidcIssuer, localIssuer   string
+		want                      []string
+	}{
+		{"no provider enabled", false, false, oidcIss, localIss, []string{}},
+		{"oidc only", true, false, oidcIss, localIss, []string{oidcIss}},
+		{"local only", false, true, oidcIss, localIss, []string{localIss}},
+		{"both enabled", true, true, oidcIss, localIss, []string{oidcIss, localIss}},
+		{"enabled with blank issuer stays closed", true, false, "", localIss, []string{}},
+	}
+	for _, tc := range cases {
+		got := trustedIssuers(tc.oidcEnabled, tc.localEnabled, tc.oidcIssuer, tc.localIssuer)
+		if len(got) != len(tc.want) {
+			t.Errorf("%s: got %v want %v", tc.name, got, tc.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Errorf("%s: got %v want %v", tc.name, got, tc.want)
+				break
+			}
+		}
+	}
+}

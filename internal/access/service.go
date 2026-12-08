@@ -30,6 +30,11 @@ type Beginner interface {
 type Service struct {
 	DB  Beginner
 	Now func() time.Time
+	// IdentityIssuers names the identity providers whose issuers an administrator
+	// may bind a user to. An empty list means the deployment never named a
+	// provider, and every bind is then refused: the capability stays closed until
+	// an operator opts in, the same way every other switch in this repository is.
+	IdentityIssuers []string
 }
 
 type Department struct {

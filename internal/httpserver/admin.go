@@ -54,6 +54,10 @@ type AdminService interface {
 	SetUserStatus(context.Context, access.TrustedIdentity, string, string) error
 	GrantAdminRole(context.Context, access.TrustedIdentity, access.GrantAdminRoleRequest) (string, error)
 	RevokeAdminRole(context.Context, access.TrustedIdentity, string) error
+	BindExternalIdentity(context.Context, access.TrustedIdentity, access.BindExternalIdentityRequest) error
+	DisableExternalIdentity(context.Context, access.TrustedIdentity, string, string, string) error
+	EnableExternalIdentity(context.Context, access.TrustedIdentity, string, string, string) error
+	ListExternalIdentities(context.Context, access.TrustedIdentity, string) ([]access.ExternalIdentity, error)
 }
 
 // HandlerWithAdmin installs management routes only when both dependencies are
@@ -88,7 +92,15 @@ func HandlerWithAdmin(database Pinger, authenticator Authenticator, admin AdminS
 			hasSubPath := strings.Contains(segment, "/")
 			switch r.Method {
 			case http.MethodGet:
-				getAdminPerson(w, r, identity, admin)
+				target, sub, found := strings.Cut(segment, "/")
+				switch {
+				case !found:
+					getAdminPerson(w, r, identity, admin)
+				case sub == "identities":
+					listAdminIdentities(w, r, identity, admin, target)
+				default:
+					rejectAdmin(w, r, http.StatusNotFound, "not_found")
+				}
 				return
 			case http.MethodPatch:
 				if hasSubPath {
@@ -504,7 +516,7 @@ func patchAdminUser(w http.ResponseWriter, r *http.Request, identity access.Trus
 }
 
 // dispatchAdminUserAction routes a POST under /api/v1/admin/users/{id}/... to the
-// credential action named by the trailing segment.
+// action named by the trailing segment.
 func dispatchAdminUserAction(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService) {
 	segment := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/users/")
 	userID, action, found := strings.Cut(segment, "/")
@@ -517,6 +529,12 @@ func dispatchAdminUserAction(w http.ResponseWriter, r *http.Request, identity ac
 		setAdminPassword(w, r, identity, admin, userID)
 	case "credential:disable":
 		disableAdminCredential(w, r, identity, admin, userID)
+	case "identities":
+		bindAdminIdentity(w, r, identity, admin, userID)
+	case "identity:disable":
+		setAdminIdentityStatus(w, r, identity, admin, userID, false)
+	case "identity:enable":
+		setAdminIdentityStatus(w, r, identity, admin, userID, true)
 	default:
 		rejectAdmin(w, r, http.StatusNotFound, "not_found")
 	}
@@ -539,6 +557,59 @@ func setAdminPassword(w http.ResponseWriter, r *http.Request, identity access.Tr
 
 func disableAdminCredential(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService, userID string) {
 	if err := admin.DisableUserCredential(r.Context(), identity, userID); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// listAdminIdentities returns a user's provider bindings. The target comes from
+// the path; a malformed target is a bad request, exactly as for the person route.
+func listAdminIdentities(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService, target string) {
+	if !validUUID(target) {
+		rejectAdmin(w, r, http.StatusBadRequest, "invalid_id")
+		return
+	}
+	identities, err := admin.ListExternalIdentities(r.Context(), identity, target)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeAdminJSON(w, http.StatusOK, identityListResponse(identities))
+}
+
+func bindAdminIdentity(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService, userID string) {
+	var body identityBody
+	if !readJSONBody(w, r, &body) {
+		return
+	}
+	if err := admin.BindExternalIdentity(r.Context(), identity, access.BindExternalIdentityRequest{
+		UserID:  userID,
+		Issuer:  body.Issuer,
+		Subject: body.Subject,
+	}); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// setAdminIdentityStatus drives the disable and enable actions, which differ only
+// in the direction and in the code the service reports on a repeat call.
+func setAdminIdentityStatus(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService, userID string, enable bool) {
+	var body identityBody
+	if !readJSONBody(w, r, &body) {
+		return
+	}
+	var err error
+	if enable {
+		err = admin.EnableExternalIdentity(r.Context(), identity, userID, body.Issuer, body.Subject)
+	} else {
+		err = admin.DisableExternalIdentity(r.Context(), identity, userID, body.Issuer, body.Subject)
+	}
+	if err != nil {
 		writeServiceError(w, err)
 		return
 	}
@@ -636,6 +707,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeAdminError(w, http.StatusConflict, "employee_no_taken")
 	case errors.Is(err, access.ErrDepartmentCodeTaken):
 		writeAdminError(w, http.StatusConflict, "department_code_taken")
+	case errors.Is(err, access.ErrIdentitySubjectTaken):
+		writeAdminError(w, http.StatusConflict, "subject_taken")
 	default:
 		slog.Error("admin service unavailable", "error", err)
 		writeAdminError(w, http.StatusServiceUnavailable, "unavailable")
@@ -685,6 +758,39 @@ type searchPersonDTO struct {
 type searchPageDTO struct {
 	People  []searchPersonDTO `json:"people"`
 	HasMore bool              `json:"has_more"`
+}
+
+// identityBody is the wire shape for every external-identity write. The user is
+// named by the path, so it never appears here.
+type identityBody struct {
+	Issuer  string `json:"issuer"`
+	Subject string `json:"subject"`
+}
+
+type externalIdentityDTO struct {
+	Issuer    string    `json:"issuer"`
+	Subject   string    `json:"subject"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type identityListDTO struct {
+	Identities []externalIdentityDTO `json:"identities"`
+}
+
+// identityListResponse never emits a nil slice, so a user without bindings reads
+// as an empty list rather than as null.
+func identityListResponse(identities []access.ExternalIdentity) identityListDTO {
+	result := identityListDTO{Identities: make([]externalIdentityDTO, 0, len(identities))}
+	for _, item := range identities {
+		result.Identities = append(result.Identities, externalIdentityDTO{
+			Issuer:    item.Issuer,
+			Subject:   item.Subject,
+			Status:    item.Status,
+			CreatedAt: item.CreatedAt,
+		})
+	}
+	return result
 }
 
 func personResponse(person access.Person) personDTO {

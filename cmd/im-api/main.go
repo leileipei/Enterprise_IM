@@ -213,7 +213,7 @@ func runAPI(parent context.Context, getenv func(string) string, logger *slog.Log
 		if enabled {
 			importAuthenticator = oidcAuth
 		}
-		handler, err = httpserver.HandlerWithAdmin(pool, authenticator, access.Service{DB: pool})
+		handler, err = httpserver.HandlerWithAdmin(pool, authenticator, access.Service{DB: pool, IdentityIssuers: trustedIssuers(enabled, localEnabled, authConfig.Issuer, localCfg.Issuer)})
 		if err != nil {
 			logger.Error("admin API unavailable")
 			return errors.New("api startup unavailable")
