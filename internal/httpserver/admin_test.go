@@ -35,6 +35,7 @@ type adminStub struct {
 	createUser        func(context.Context, access.TrustedIdentity, access.CreateUserRequest) (string, error)
 	setPassword       func(context.Context, access.TrustedIdentity, string, string) error
 	disableCredential func(context.Context, access.TrustedIdentity, string) error
+	setStatus         func(context.Context, access.TrustedIdentity, string, string) error
 }
 
 func (s adminStub) GetManagedPerson(ctx context.Context, id access.TrustedIdentity, target string) (access.Person, error) {
@@ -61,6 +62,10 @@ func (s adminStub) DisableUserCredential(ctx context.Context, id access.TrustedI
 	return s.disableCredential(ctx, id, target)
 }
 
+func (s adminStub) SetUserStatus(ctx context.Context, id access.TrustedIdentity, target, status string) error {
+	return s.setStatus(ctx, id, target, status)
+}
+
 func verified(_ context.Context, token string) (VerifiedIdentity, error) {
 	if token != "verified-token" {
 		return VerifiedIdentity{}, errors.New("secret verifier detail")
@@ -84,6 +89,7 @@ func testAdmin() adminStub {
 		disableCredential: func(context.Context, access.TrustedIdentity, string) error {
 			return nil
 		},
+		setStatus: func(context.Context, access.TrustedIdentity, string, string) error { return nil },
 	}
 }
 
@@ -315,7 +321,7 @@ func TestAdminAuthenticatesBeforeMethodAndPathDispatch(t *testing.T) {
 	}
 	res := httptest.NewRecorder()
 	handler.ServeHTTP(res, adminRequest(http.MethodDelete, "/api/v1/admin/users/"+targetUserID))
-	if res.Code != http.StatusMethodNotAllowed || res.Header().Get("Allow") != "GET, POST" || !strings.Contains(res.Body.String(), `"error_code":"method_not_allowed"`) {
+	if res.Code != http.StatusMethodNotAllowed || res.Header().Get("Allow") != "GET, PATCH, POST" || !strings.Contains(res.Body.String(), `"error_code":"method_not_allowed"`) {
 		t.Fatalf("authenticated wrong method: %d %s", res.Code, res.Body.String())
 	}
 }
@@ -492,6 +498,77 @@ func TestAdminUserActionRoutesRejectBadPathsAndMethods(t *testing.T) {
 		handler.ServeHTTP(res, adminRequest(tc.method, tc.path))
 		if res.Code != tc.status {
 			t.Fatalf("%s %s: got %d want %d", tc.method, tc.path, res.Code, tc.status)
+		}
+	}
+}
+
+func TestAdminSetUserStatusUsesVerifiedIdentity(t *testing.T) {
+	service := testAdmin()
+	service.setStatus = func(_ context.Context, id access.TrustedIdentity, target, status string) error {
+		if id != (access.TrustedIdentity{TenantID: tenantID, UserID: actorID, ActingMembershipID: actingID}) || target != targetUserID || status != "frozen" {
+			t.Fatalf("wrong service input: %+v %s %s", id, target, status)
+		}
+		return nil
+	}
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, adminJSONRequest(http.MethodPatch, "/api/v1/admin/users/"+targetUserID, `{"status":"frozen"}`))
+	if res.Code != http.StatusNoContent || res.Body.Len() != 0 {
+		t.Fatalf("set status response: %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestAdminSetUserStatusRejectsInvalidRequest(t *testing.T) {
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), testAdmin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		method, path, body string
+		status             int
+		code               string
+	}{
+		{http.MethodPatch, "/api/v1/admin/users/not-a-uuid", `{"status":"frozen"}`, http.StatusBadRequest, "invalid_id"},
+		{http.MethodPatch, "/api/v1/admin/users/" + targetUserID, ``, http.StatusBadRequest, "invalid_request"},
+		{http.MethodPatch, "/api/v1/admin/users/" + targetUserID, `not json`, http.StatusBadRequest, "invalid_request"},
+		{http.MethodPatch, "/api/v1/admin/users/" + targetUserID + "/password", `{"status":"frozen"}`, http.StatusNotFound, "not_found"},
+	}
+	for _, tc := range cases {
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, adminJSONRequest(tc.method, tc.path, tc.body))
+		if res.Code != tc.status || !strings.Contains(res.Body.String(), `"error_code":"`+tc.code+`"`) {
+			t.Fatalf("%s %s %q: %d %s", tc.method, tc.path, tc.body, res.Code, res.Body.String())
+		}
+	}
+}
+
+func TestAdminSetUserStatusMapsServiceErrors(t *testing.T) {
+	cases := []struct {
+		serviceError error
+		status       int
+		code         string
+	}{
+		{access.ErrInvalidIdentity, http.StatusForbidden, "invalid_identity"},
+		{access.ErrNotFound, http.StatusNotFound, "not_found"},
+		{access.ErrInvalidRequest, http.StatusBadRequest, "invalid_request"},
+		{access.ErrConflict, http.StatusConflict, "conflict"},
+	}
+	for _, tc := range cases {
+		service := testAdmin()
+		service.setStatus = func(context.Context, access.TrustedIdentity, string, string) error {
+			return tc.serviceError
+		}
+		handler, err := HandlerWithAdmin(nil, authFunc(verified), service)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, adminJSONRequest(http.MethodPatch, "/api/v1/admin/users/"+targetUserID, `{"status":"frozen"}`))
+		if res.Code != tc.status || !strings.Contains(res.Body.String(), `"error_code":"`+tc.code+`"`) {
+			t.Fatalf("error %v: %d %s", tc.serviceError, res.Code, res.Body.String())
 		}
 	}
 }
