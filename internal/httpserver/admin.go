@@ -45,6 +45,7 @@ type AdminService interface {
 	CreateUser(context.Context, access.TrustedIdentity, access.CreateUserRequest) (string, error)
 	SetUserPassword(context.Context, access.TrustedIdentity, string, string) error
 	DisableUserCredential(context.Context, access.TrustedIdentity, string) error
+	SetUserStatus(context.Context, access.TrustedIdentity, string, string) error
 }
 
 // HandlerWithAdmin installs management routes only when both dependencies are
@@ -75,16 +76,27 @@ func HandlerWithAdmin(database Pinger, authenticator Authenticator, admin AdminS
 				rejectAdmin(w, r, http.StatusMethodNotAllowed, "method_not_allowed")
 			}
 		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/users/"):
-			if r.Method == http.MethodGet {
+			segment := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/users/")
+			hasSubPath := strings.Contains(segment, "/")
+			switch r.Method {
+			case http.MethodGet:
 				getAdminPerson(w, r, identity, admin)
 				return
-			}
-			if r.Method != http.MethodPost {
-				w.Header().Set("Allow", "GET, POST")
+			case http.MethodPatch:
+				if hasSubPath {
+					rejectAdmin(w, r, http.StatusNotFound, "not_found")
+					return
+				}
+				patchAdminUser(w, r, identity, admin)
+				return
+			case http.MethodPost:
+				dispatchAdminUserAction(w, r, identity, admin)
+				return
+			default:
+				w.Header().Set("Allow", "GET, PATCH, POST")
 				rejectAdmin(w, r, http.StatusMethodNotAllowed, "method_not_allowed")
 				return
 			}
-			dispatchAdminUserAction(w, r, identity, admin)
 		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/memberships/"):
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", http.MethodPost)
@@ -216,6 +228,29 @@ func createAdminUser(w http.ResponseWriter, r *http.Request, identity access.Tru
 	writeAdminJSON(w, http.StatusCreated, struct {
 		ID string `json:"id"`
 	}{ID: userID})
+}
+
+// patchAdminUser changes a user's lifecycle status (freeze, restore, depart).
+// The acting administrator's tenant and identity come from the verified token;
+// only the target status is read from the body.
+func patchAdminUser(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService) {
+	target := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/users/")
+	if !validUUID(target) {
+		rejectAdmin(w, r, http.StatusBadRequest, "invalid_id")
+		return
+	}
+	var body struct {
+		Status string `json:"status"`
+	}
+	if !readJSONBody(w, r, &body) {
+		return
+	}
+	if err := admin.SetUserStatus(r.Context(), identity, target, body.Status); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // dispatchAdminUserAction routes a POST under /api/v1/admin/users/{id}/... to the
