@@ -46,6 +46,7 @@ type AdminService interface {
 	AssignDepartment(context.Context, access.TrustedIdentity, access.AssignDepartmentRequest) (string, error)
 	EndDepartmentAssignment(context.Context, access.TrustedIdentity, string) error
 	CreateDepartment(context.Context, access.TrustedIdentity, access.CreateDepartmentRequest) (string, error)
+	DisableDepartment(context.Context, access.TrustedIdentity, string) error
 	CreateUser(context.Context, access.TrustedIdentity, access.CreateUserRequest) (string, error)
 	SetUserPassword(context.Context, access.TrustedIdentity, string, string) error
 	DisableUserCredential(context.Context, access.TrustedIdentity, string) error
@@ -130,7 +131,7 @@ func HandlerWithAdmin(database Pinger, authenticator Authenticator, admin AdminS
 				rejectAdmin(w, r, http.StatusMethodNotAllowed, "method_not_allowed")
 				return
 			}
-			endAdminDepartment(w, r, identity, admin)
+			adminDepartmentAction(w, r, identity, admin)
 		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/organizations/"):
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", http.MethodPost)
@@ -302,19 +303,25 @@ func endAdminMembership(w http.ResponseWriter, r *http.Request, identity access.
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// endAdminDepartment closes a department assignment without touching the parent
-// organization membership. Leaving an organization remains a separate operation.
-func endAdminDepartment(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService) {
+// adminDepartmentAction dispatches the action-suffixed department operations.
+// Both take no request body: their only arguments are the department id in the
+// path and the verified identity, so no body field can be misread as input.
+func adminDepartmentAction(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService) {
 	segment := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/departments/")
 	if strings.Contains(segment, "/") {
 		rejectAdmin(w, r, http.StatusNotFound, "not_found")
 		return
 	}
-	if !strings.HasSuffix(segment, ":end") {
+	var target, action string
+	switch {
+	case strings.HasSuffix(segment, ":end"):
+		target, action = strings.TrimSuffix(segment, ":end"), "end"
+	case strings.HasSuffix(segment, ":disable"):
+		target, action = strings.TrimSuffix(segment, ":disable"), "disable"
+	default:
 		rejectAdmin(w, r, http.StatusNotFound, "not_found")
 		return
 	}
-	target := strings.TrimSuffix(segment, ":end")
 	if !validUUID(target) {
 		rejectAdmin(w, r, http.StatusBadRequest, "invalid_id")
 		return
@@ -324,7 +331,15 @@ func endAdminDepartment(w http.ResponseWriter, r *http.Request, identity access.
 		rejectAdmin(w, r, http.StatusBadRequest, "unexpected_body")
 		return
 	}
-	if err := admin.EndDepartmentAssignment(r.Context(), identity, target); err != nil {
+	switch action {
+	case "end":
+		// Closes a department assignment without touching the parent organization
+		// membership; leaving an organization stays a separate operation.
+		err = admin.EndDepartmentAssignment(r.Context(), identity, target)
+	case "disable":
+		err = admin.DisableDepartment(r.Context(), identity, target)
+	}
+	if err != nil {
 		writeServiceError(w, err)
 		return
 	}
