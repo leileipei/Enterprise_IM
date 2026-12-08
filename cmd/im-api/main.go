@@ -19,6 +19,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/leileipei/Enterprise_IM/internal/access"
 	"github.com/leileipei/Enterprise_IM/internal/httpserver"
+	"github.com/leileipei/Enterprise_IM/internal/localauth"
+	"github.com/leileipei/Enterprise_IM/internal/localauthconfig"
+	"github.com/leileipei/Enterprise_IM/internal/localauthhttp"
+	"github.com/leileipei/Enterprise_IM/internal/localauthtoken"
 	"github.com/leileipei/Enterprise_IM/internal/nativeauth"
 	"github.com/leileipei/Enterprise_IM/internal/objectstore"
 	"github.com/leileipei/Enterprise_IM/internal/oidcauth"
@@ -27,6 +31,7 @@ import (
 	"github.com/leileipei/Enterprise_IM/internal/realtime"
 	"github.com/leileipei/Enterprise_IM/internal/webclient"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/time/rate"
 )
 
 func main() {
@@ -71,6 +76,47 @@ func runAPI(parent context.Context, getenv func(string) string, logger *slog.Log
 		logger.Error("invalid OIDC configuration")
 		return errors.New("api startup unavailable")
 	}
+	localCfg, err := localauthconfig.ConfigFromEnv(getenv)
+	if err != nil {
+		logger.Error("invalid local authentication configuration")
+		return errors.New("api startup unavailable")
+	}
+	localEnabled := localCfg.Enabled
+
+	// Build the identity-provider authenticators and compose the one the
+	// authenticated surface will use. Each provider is constructed only when
+	// enabled, and passed as an interface so a disabled provider reads as nil.
+	var oidcAuth httpserver.Authenticator
+	var oidcConcrete *oidcauth.Authenticator
+	if enabled {
+		oidcConcrete, err = oidcauth.New(ctx, authConfig, oidcauth.Store{DB: pool})
+		if err != nil {
+			logger.Error("OIDC authentication unavailable")
+			return errors.New("api startup unavailable")
+		}
+		oidcAuth = oidcConcrete
+	}
+	var localSigner *localauthtoken.Signer
+	var localAuth httpserver.Authenticator
+	if localEnabled {
+		localSigner, err = localCfg.Signer(nil)
+		if err != nil {
+			logger.Error("local authentication signing key unavailable")
+			return errors.New("api startup unavailable")
+		}
+		localAuth, err = localCfg.Authenticator(nil)
+		if err != nil {
+			logger.Error("local authentication verifier unavailable")
+			return errors.New("api startup unavailable")
+		}
+	}
+	authenticator, err := buildAuthenticator(enabled, localEnabled, authConfig.Issuer, oidcAuth, localCfg.Issuer, localAuth)
+	if err != nil {
+		logger.Error("authentication composition unavailable")
+		return errors.New("api startup unavailable")
+	}
+	authSurface := enabled || localEnabled
+
 	metricsEnabled, err := metricsEnabledFromEnv(getenv)
 	if err != nil {
 		logger.Error("invalid metrics configuration")
@@ -151,25 +197,22 @@ func runAPI(parent context.Context, getenv func(string) string, logger *slog.Log
 		logger.Error("invalid realtime Stream configuration")
 		return errors.New("api startup unavailable")
 	}
-	if enabled {
+	if authSurface {
 		messageRate, err := messageRateFromEnv(getenv)
 		if err != nil {
 			logger.Error("invalid message rate configuration")
 			return errors.New("api startup unavailable")
 		}
-		authenticator, err := oidcauth.New(ctx, authConfig, oidcauth.Store{DB: pool})
-		if err != nil {
-			logger.Error("OIDC authentication unavailable")
-			return errors.New("api startup unavailable")
-		}
 		if nativeConfig.Enabled {
-			nativeBroker, err = nativeauth.NewBroker(nativeConfig.Config, authenticator.VerifyNativeTokens, nil, receiptService.AllowNativeOAuthRequest)
+			nativeBroker, err = nativeauth.NewBroker(nativeConfig.Config, oidcConcrete.VerifyNativeTokens, nil, receiptService.AllowNativeOAuthRequest)
 			if err != nil {
 				logger.Error("native authentication broker unavailable")
 				return errors.New("api startup unavailable")
 			}
 		}
-		importAuthenticator = authenticator
+		if enabled {
+			importAuthenticator = oidcAuth
+		}
 		handler, err = httpserver.HandlerWithAdmin(pool, authenticator, access.Service{DB: pool})
 		if err != nil {
 			logger.Error("admin API unavailable")
@@ -296,6 +339,24 @@ func runAPI(parent context.Context, getenv func(string) string, logger *slog.Log
 	if !enabled {
 		handler = httpserver.HandlerWithClosedReceipts(handler)
 		handler = httpserver.HandlerWithFileContentModes(handler, false, false)
+	}
+	if localEnabled {
+		localLimiter, limiterErr := localauthhttp.NewGlobalRateLimiter(rate.Limit(localCfg.LoginRatePerSecond), localCfg.LoginBurst)
+		if limiterErr != nil {
+			logger.Error("local login rate limiter unavailable")
+			return errors.New("api startup unavailable")
+		}
+		handler, err = httpserver.HandlerWithLocalLogin(handler, &localauthhttp.Handler{
+			DB:      pool,
+			Auth:    localauth.Service{DB: pool},
+			Issuer:  localSigner,
+			Limiter: localLimiter,
+		})
+		if err != nil {
+			logger.Error("local login endpoint unavailable")
+			return errors.New("api startup unavailable")
+		}
+		logger.Info("local authentication enabled", "path", httpserver.LocalLoginPath)
 	}
 	handler, err = httpserver.HandlerWithRuntimeReady(handler, readyChecks...)
 	if err != nil {
