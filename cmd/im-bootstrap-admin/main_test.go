@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/leileipei/Enterprise_IM/internal/credential"
 )
 
 func testEnv(values map[string]string) func(string) string {
@@ -264,6 +266,290 @@ func TestRunSuccessPathPrintsIdentifiersOnly(t *testing.T) {
 	}), open); code != exitRefused {
 		t.Fatalf("second run exit code: got %d want %d", code, exitRefused)
 	}
+}
+
+// writePasswordFile places a fictional initial password where the command can
+// read it, and returns the path. Only the path is ever handed to the command.
+func writePasswordFile(t *testing.T, contents string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "initial-password")
+	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestInitialPasswordFromEnv(t *testing.T) {
+	// An unset or blank variable means "seed no credential", which is the shape
+	// the command had before this option existed.
+	for _, values := range []map[string]string{
+		nil,
+		{"IM_BOOTSTRAP_ADMIN_PASSWORD_FILE": ""},
+		{"IM_BOOTSTRAP_ADMIN_PASSWORD_FILE": "   "},
+	} {
+		password, err := initialPasswordFromEnv(testEnv(values))
+		if err != nil || password != "" {
+			t.Fatalf("unsafe password source accepted: %+v password=%q err=%v", values, password, err)
+		}
+	}
+
+	// Only the first line is the password, and its line terminator is the only
+	// thing stripped: inner and surrounding spaces stay part of the secret.
+	if got := mustReadPasswordFile(t, "  Str0ng-Passw0rd! \nsecond line\n"); got != "  Str0ng-Passw0rd! " {
+		t.Fatalf("first line not read verbatim: %q", got)
+	}
+	if got := mustReadPasswordFile(t, "Str0ng-Passw0rd!\r\nnext\r\n"); got != "Str0ng-Passw0rd!" {
+		t.Fatalf("CRLF terminator not stripped: %q", got)
+	}
+	if got := mustReadPasswordFile(t, "Str0ng-Passw0rd!"); got != "Str0ng-Passw0rd!" {
+		t.Fatalf("file without a terminator: %q", got)
+	}
+
+	// Every failure is reported without echoing the file's contents.
+	for name, contents := range map[string]string{
+		"empty":        "",
+		"blank":        "   \n",
+		"newline only": "\n",
+		"too large":    strings.Repeat("a", maxBootstrapPasswordFileBytes+1),
+	} {
+		if _, err := initialPasswordFromEnv(testEnv(map[string]string{
+			"IM_BOOTSTRAP_ADMIN_PASSWORD_FILE": writePasswordFile(t, contents),
+		})); err == nil {
+			t.Fatalf("%s: file accepted", name)
+		} else if strings.Contains(err.Error(), strings.Repeat("a", 16)) {
+			t.Fatalf("%s: error echoes file contents: %v", name, err)
+		}
+	}
+
+	// A path that cannot be opened is refused rather than silently treated as
+	// "no password", which would leave the operator believing a credential exists.
+	for name, path := range map[string]string{
+		"missing":   filepath.Join(t.TempDir(), "no-such-file"),
+		"directory": t.TempDir(),
+	} {
+		if _, err := initialPasswordFromEnv(testEnv(map[string]string{
+			"IM_BOOTSTRAP_ADMIN_PASSWORD_FILE": path,
+		})); err == nil {
+			t.Fatalf("%s: unreadable path accepted", name)
+		}
+	}
+}
+
+func mustReadPasswordFile(t *testing.T, contents string) string {
+	t.Helper()
+	password, err := initialPasswordFromEnv(testEnv(map[string]string{
+		"IM_BOOTSTRAP_ADMIN_PASSWORD_FILE": writePasswordFile(t, contents),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return password
+}
+
+// credentialSchema brings user_credentials into a fixture's private schema. The
+// shared fixture applies only the migrations that predate 000027, and widening it
+// would change what the existing cases set up, so it is applied on demand.
+func credentialSchema(t *testing.T, open func(context.Context, string) (*pgx.Conn, error), dsn string) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	migration, err := os.ReadFile("../../db/migrations/000027_user_credentials.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.PgConn().Exec(ctx, string(migration)).ReadAll(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRunSeedsInitialCredentialFromFile drives the whole path an operator takes:
+// the password arrives through a file, and the account it produces can actually
+// authenticate. The password itself must not appear anywhere on the terminal.
+func TestRunSeedsInitialCredentialFromFile(t *testing.T) {
+	dsn, open, tenantCode, orgCode := bootstrapFixture(t)
+	credentialSchema(t, open, dsn)
+	const password = "Im-Br00tstrap-Passw0rd!"
+	path := writePasswordFile(t, password+"\n")
+
+	var stdout, stderr strings.Builder
+	args := []string{"-tenant", tenantCode, "-organization", orgCode,
+		"-employee-no", "BOOTC1", "-display-name", "引导管理员"}
+	code := run(context.Background(), args, &stdout, &stderr, testEnv(map[string]string{
+		"IM_BOOTSTRAP_ADMIN_ENABLED":       "true",
+		"IM_DATABASE_URL":                  dsn,
+		"IM_BOOTSTRAP_ADMIN_PASSWORD_FILE": path,
+	}), open)
+	if code != exitOK {
+		t.Fatalf("exit code: got %d want %d, stderr=%q", code, exitOK, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "initial_credential=seeded") {
+		t.Fatalf("stdout does not report the seeded credential: %q", out)
+	}
+	if strings.Contains(out, password) || strings.Contains(stderr.String(), password) {
+		t.Fatal("the initial password reached the terminal")
+	}
+	if strings.Contains(out, "BOOTC1") || strings.Contains(out, "引导管理员") {
+		t.Fatalf("personnel data reached the terminal: %q", out)
+	}
+
+	// The stored digest must verify the password the operator supplied, and the
+	// credential must belong to the user the run created.
+	userID := valueAfter(t, out, "user_id=")
+	ctx := context.Background()
+	conn, err := open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	var hash, status string
+	if err := conn.QueryRow(ctx, `
+SELECT secret_hash,status FROM user_credentials WHERE user_id=$1 AND kind='password'`, userID).
+		Scan(&hash, &status); err != nil {
+		t.Fatalf("no credential for the bootstrapped administrator: %v", err)
+	}
+	if status != "active" {
+		t.Fatalf("credential status: got %q want active", status)
+	}
+	match, err := credential.VerifyPassword(password, hash)
+	if err != nil || !match {
+		t.Fatalf("stored digest does not verify the supplied password: match=%v err=%v", match, err)
+	}
+}
+
+// TestRunWithoutPasswordFileReportsNoCredential pins the default: no file means no
+// credential, and the operator is told so explicitly rather than left to guess.
+func TestRunWithoutPasswordFileReportsNoCredential(t *testing.T) {
+	dsn, open, tenantCode, orgCode := bootstrapFixture(t)
+	credentialSchema(t, open, dsn)
+
+	var stdout, stderr strings.Builder
+	args := []string{"-tenant", tenantCode, "-organization", orgCode,
+		"-employee-no", "BOOTC2", "-display-name", "引导管理员"}
+	if code := run(context.Background(), args, &stdout, &stderr, testEnv(map[string]string{
+		"IM_BOOTSTRAP_ADMIN_ENABLED": "true",
+		"IM_DATABASE_URL":            dsn,
+	}), open); code != exitOK {
+		t.Fatalf("exit code: got %d want %d, stderr=%q", code, exitOK, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "initial_credential=none") {
+		t.Fatalf("stdout does not report the absence of a credential: %q", stdout.String())
+	}
+	userID := valueAfter(t, stdout.String(), "user_id=")
+	conn, err := open(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	var credentials int
+	if err := conn.QueryRow(context.Background(),
+		"SELECT count(*) FROM user_credentials WHERE user_id=$1", userID).Scan(&credentials); err != nil {
+		t.Fatal(err)
+	}
+	if credentials != 0 {
+		t.Fatalf("credentials created without a password file: got %d want 0", credentials)
+	}
+}
+
+// TestRunRefusesShortInitialPassword checks the storage-layer floor surfaces as an
+// operator error, that nothing is committed, and that the secret is not echoed.
+func TestRunRefusesShortInitialPassword(t *testing.T) {
+	dsn, open, tenantCode, orgCode := bootstrapFixture(t)
+	credentialSchema(t, open, dsn)
+	// Deliberately unlike any word in the refusal message, so the leak check
+	// below cannot pass by accident.
+	const password = "Zq7!"
+	path := writePasswordFile(t, password+"\n")
+
+	var stdout, stderr strings.Builder
+	args := []string{"-tenant", tenantCode, "-organization", orgCode,
+		"-employee-no", "BOOTC3", "-display-name", "引导管理员"}
+	code := run(context.Background(), args, &stdout, &stderr, testEnv(map[string]string{
+		"IM_BOOTSTRAP_ADMIN_ENABLED":       "true",
+		"IM_DATABASE_URL":                  dsn,
+		"IM_BOOTSTRAP_ADMIN_PASSWORD_FILE": path,
+	}), open)
+	if code != exitOperator {
+		t.Fatalf("exit code: got %d want %d, stderr=%q", code, exitOperator, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "too short") {
+		t.Fatalf("stderr does not name the problem: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), password) {
+		t.Fatal("the initial password reached the terminal")
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("refused run wrote to stdout: %q", stdout.String())
+	}
+	conn, err := open(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	var users int
+	if err := conn.QueryRow(context.Background(), "SELECT count(*) FROM users").Scan(&users); err != nil {
+		t.Fatal(err)
+	}
+	if users != 0 {
+		t.Fatalf("users committed for a refused run: got %d want 0", users)
+	}
+}
+
+// TestRunRefusesUnreadablePasswordFile guards the fail-loud path: a typo in the
+// variable must not silently produce an administrator who cannot log in.
+func TestRunRefusesUnreadablePasswordFile(t *testing.T) {
+	dsn, open, tenantCode, orgCode := bootstrapFixture(t)
+	credentialSchema(t, open, dsn)
+
+	var stdout, stderr strings.Builder
+	args := []string{"-tenant", tenantCode, "-organization", orgCode,
+		"-employee-no", "BOOTC4", "-display-name", "引导管理员"}
+	code := run(context.Background(), args, &stdout, &stderr, testEnv(map[string]string{
+		"IM_BOOTSTRAP_ADMIN_ENABLED":       "true",
+		"IM_DATABASE_URL":                  dsn,
+		"IM_BOOTSTRAP_ADMIN_PASSWORD_FILE": filepath.Join(t.TempDir(), "no-such-file"),
+	}), open)
+	if code != exitOperator {
+		t.Fatalf("exit code: got %d want %d, stderr=%q", code, exitOperator, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "IM_BOOTSTRAP_ADMIN_PASSWORD_FILE") {
+		t.Fatalf("stderr does not name the variable: %q", stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("refused run wrote to stdout: %q", stdout.String())
+	}
+	conn, err := open(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	var users int
+	if err := conn.QueryRow(context.Background(), "SELECT count(*) FROM users").Scan(&users); err != nil {
+		t.Fatal(err)
+	}
+	if users != 0 {
+		t.Fatalf("users committed for a refused run: got %d want 0", users)
+	}
+}
+
+// valueAfter extracts a generated identifier from the command's stdout so the
+// test can verify the row it refers to without printing the identifier itself.
+func valueAfter(t *testing.T, out, prefix string) string {
+	t.Helper()
+	index := strings.Index(out, prefix)
+	if index < 0 {
+		t.Fatalf("stdout has no %s: %q", prefix, out)
+	}
+	rest := out[index+len(prefix):]
+	end := strings.IndexByte(rest, '\n')
+	if end < 0 {
+		t.Fatalf("truncated %s value", prefix)
+	}
+	return rest[:end]
 }
 
 func TestRunRefusesUnknownTenantAndOrganization(t *testing.T) {

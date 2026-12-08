@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/leileipei/Enterprise_IM/internal/credential"
 )
 
 // bootstrapAdmin limits on the provisioned fields. Tenant and organization are
@@ -24,21 +25,31 @@ var ErrBootstrapAlreadyDone = errors.New("tenant already has an administrator")
 // BootstrapAdminRequest describes the first administrator of a tenant. The tenant
 // and the organization must already exist — provisioning a tenant or an
 // organization is a separate decision and is not part of bootstrapping.
+//
+// InitialPassword, when non-empty, also seeds an active password credential so the
+// new administrator can authenticate locally without an external provider. It
+// stays empty by default, which preserves the original bootstrap shape: identity
+// and authority only, no way to log in. An administrator granted later reaches the
+// same state through CreateUser, whose InitialPassword field works identically.
 type BootstrapAdminRequest struct {
 	TenantCode       string
 	OrganizationCode string
 	GlobalEmployeeNo string
 	DisplayName      string
+	InitialPassword  string
 }
 
 // BootstrapAdminResult carries the identifiers created by a bootstrap run, so the
-// operator can verify the result and the audit row can be traced.
+// operator can verify the result and the audit row can be traced. CredentialSet
+// reports whether a password credential was seeded; the secret itself is never
+// returned.
 type BootstrapAdminResult struct {
 	TenantID       string
 	OrganizationID string
 	UserID         string
 	MembershipID   string
 	GrantID        string
+	CredentialSet  bool
 }
 
 // BootstrapGroupAdmin creates the first group administrator of an existing tenant.
@@ -67,8 +78,16 @@ type BootstrapAdminResult struct {
 // inactive organization is refused with ErrNotFound or ErrConflict.
 //
 // The created membership is the user's primary one and the created grant is
-// unscoped group_admin, matching the shape GrantAdminRole produces. No credential
-// is created: how the administrator authenticates is a separate decision.
+// unscoped group_admin, matching the shape GrantAdminRole produces.
+//
+// InitialPassword is optional. When set it is seeded inside the same transaction
+// as the grant, because an administrator with authority but no credential cannot
+// reach the management API that would create one — the two halves of the bootstrap
+// must succeed or fail together. The password is hashed before the transaction
+// opens so PBKDF2 work does not hold row locks, and, as in CreateUser, the
+// credential insert needs no separate audit row: one business action, one audit
+// record. When it is empty the run behaves exactly as before and creates no
+// credential.
 func (s Service) BootstrapGroupAdmin(ctx context.Context, req BootstrapAdminRequest) (BootstrapAdminResult, error) {
 	var result BootstrapAdminResult
 	if s.DB == nil {
@@ -84,6 +103,20 @@ func (s Service) BootstrapGroupAdmin(ctx context.Context, req BootstrapAdminRequ
 		strings.ContainsRune(req.TenantCode, 0) || strings.ContainsRune(req.OrganizationCode, 0) ||
 		strings.ContainsRune(req.GlobalEmployeeNo, 0) || strings.ContainsRune(req.DisplayName, 0) {
 		return result, ErrInvalidRequest
+	}
+	// The password is deliberately not trimmed: surrounding whitespace is part of
+	// the secret the operator chose. Same floor and same shape as CreateUser.
+	if req.InitialPassword != "" && len(req.InitialPassword) < MinPasswordLength {
+		return result, ErrPasswordTooShort
+	}
+	// Hash outside the transaction so PBKDF2 work does not hold row locks.
+	var secretHash string
+	if req.InitialPassword != "" {
+		hash, err := credential.HashPassword(req.InitialPassword)
+		if err != nil {
+			return result, err
+		}
+		secretHash = hash
 	}
 
 	tx, err := s.DB.Begin(ctx)
@@ -172,6 +205,17 @@ INSERT INTO admin_grants (id,tenant_id,membership_id,membership_organization_id,
 VALUES (gen_random_uuid(),$1,$2,$3,'group_admin',$4) RETURNING id`,
 		tenantID, result.MembershipID, organizationID, at).Scan(&result.GrantID); err != nil {
 		return result, err
+	}
+	// The user was inserted above, so the (tenant_id,user_id,kind) key cannot
+	// already be present; a plain insert is the honest statement of that.
+	if secretHash != "" {
+		if _, err := tx.Exec(ctx, `
+INSERT INTO user_credentials (tenant_id,user_id,kind,secret_hash,status,failed_attempts,locked_until,password_updated_at,updated_at)
+VALUES ($1,$2,'password',$3,'active',0,NULL,$4,$4)`,
+			tenantID, result.UserID, secretHash, at); err != nil {
+			return result, err
+		}
+		result.CredentialSet = true
 	}
 
 	// The actor is the administrator this run created: no principal existed before.

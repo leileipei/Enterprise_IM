@@ -6,8 +6,14 @@
 // explicitly set to true (invariant 4). It runs exactly once per tenant: afterwards
 // every administrator is granted through the management API.
 //
+// The new administrator can be given an initial password in the same run by
+// naming a file through IM_BOOTSTRAP_ADMIN_PASSWORD_FILE. Without it the account
+// holds authority but cannot log in locally, which is the shape the command had
+// before and remains the default.
+//
 // Output is deliberately limited to generated identifiers. Names and employee
-// numbers are personnel data and must not reach the terminal history.
+// numbers are personnel data and must not reach the terminal history, and neither
+// does the password.
 package main
 
 import (
@@ -31,6 +37,11 @@ const (
 	exitRefused  = 1
 	exitOperator = 2
 )
+
+// maxBootstrapPasswordFileBytes bounds how much of the password file is read, so
+// a wrong path pointing at a large file cannot exhaust memory. Only the first line
+// is used; anything past it is ignored.
+const maxBootstrapPasswordFileBytes = 8192
 
 type bootstrapConfig struct {
 	DatabaseURL string
@@ -92,6 +103,44 @@ func parseArgs(args []string) (bootstrapArgs, error) {
 	return parsed, nil
 }
 
+// initialPasswordFromEnv reads the optional initial password for the new
+// administrator. The secret arrives through a file named by
+// IM_BOOTSTRAP_ADMIN_PASSWORD_FILE, never through an argument: a command line is
+// kept in shell history and visible to every other user on the host. The first
+// line of the file is the password and only its line terminator is stripped, so
+// leading and trailing spaces remain part of the secret.
+//
+// An unset or blank variable means no credential is seeded and the run keeps the
+// original bootstrap shape. Every problem with the file is an operator error and
+// is reported without echoing its contents or the path's neighbours.
+func initialPasswordFromEnv(getenv func(string) string) (string, error) {
+	path := strings.TrimSpace(getenv("IM_BOOTSTRAP_ADMIN_PASSWORD_FILE"))
+	if path == "" {
+		return "", nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return "", errors.New("IM_BOOTSTRAP_ADMIN_PASSWORD_FILE points at a file that cannot be opened")
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxBootstrapPasswordFileBytes+1))
+	if err != nil {
+		return "", errors.New("IM_BOOTSTRAP_ADMIN_PASSWORD_FILE points at a file that cannot be read")
+	}
+	if len(data) > maxBootstrapPasswordFileBytes {
+		return "", errors.New("IM_BOOTSTRAP_ADMIN_PASSWORD_FILE points at a file that is too large")
+	}
+	password := string(data)
+	if index := strings.IndexByte(password, '\n'); index >= 0 {
+		password = password[:index]
+	}
+	password = strings.TrimSuffix(password, "\r")
+	if strings.TrimSpace(password) == "" {
+		return "", errors.New("the file named by IM_BOOTSTRAP_ADMIN_PASSWORD_FILE holds no password")
+	}
+	return password, nil
+}
+
 // openConn is injectable so tests can supply a connection without a live server.
 func openConn(ctx context.Context, databaseURL string) (*pgx.Conn, error) {
 	return pgx.Connect(ctx, databaseURL)
@@ -109,6 +158,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, getenv fu
 		fmt.Fprintln(stderr, err)
 		return exitOperator
 	}
+	// Read the password before opening the database: bad input must not cost a
+	// connection, and the run must not half-start.
+	password, err := initialPasswordFromEnv(getenv)
+	if err != nil {
+		fmt.Fprintln(stderr, "refused:", err)
+		return exitOperator
+	}
 	conn, err := open(ctx, config.DatabaseURL)
 	if err != nil {
 		// Never echo the URL: it can carry credentials.
@@ -122,6 +178,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, getenv fu
 		OrganizationCode: parsed.OrganizationCode,
 		GlobalEmployeeNo: parsed.GlobalEmployeeNo,
 		DisplayName:      parsed.DisplayName,
+		InitialPassword:  password,
 	})
 	switch {
 	case errors.Is(err, access.ErrBootstrapAlreadyDone):
@@ -139,14 +196,22 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, getenv fu
 	case errors.Is(err, access.ErrInvalidRequest):
 		fmt.Fprintln(stderr, "refused: the supplied values are missing, over-long, or contain a NUL byte")
 		return exitOperator
+	case errors.Is(err, access.ErrPasswordTooShort):
+		// Nothing about the secret is reported, not even its length.
+		fmt.Fprintln(stderr, "refused: the initial password is too short")
+		return exitOperator
 	case err != nil:
 		// The database or audit layer failed; the transaction rolled back.
 		fmt.Fprintln(stderr, "refused: the bootstrap did not complete and nothing was committed")
 		return exitRefused
 	}
 	// Identifiers only: no names and no employee numbers on the terminal.
-	fmt.Fprintf(stdout, "tenant_id=%s\norganization_id=%s\nuser_id=%s\nmembership_id=%s\ngrant_id=%s\n",
-		result.TenantID, result.OrganizationID, result.UserID, result.MembershipID, result.GrantID)
+	credentialState := "none"
+	if result.CredentialSet {
+		credentialState = "seeded"
+	}
+	fmt.Fprintf(stdout, "tenant_id=%s\norganization_id=%s\nuser_id=%s\nmembership_id=%s\ngrant_id=%s\ninitial_credential=%s\n",
+		result.TenantID, result.OrganizationID, result.UserID, result.MembershipID, result.GrantID, credentialState)
 	return exitOK
 }
 
