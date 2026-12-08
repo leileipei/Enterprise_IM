@@ -29,9 +29,12 @@ func (f authFunc) Authenticate(ctx context.Context, token string) (VerifiedIdent
 }
 
 type adminStub struct {
-	get    func(context.Context, access.TrustedIdentity, string) (access.Person, error)
-	end    func(context.Context, access.TrustedIdentity, string) error
-	search func(context.Context, access.TrustedIdentity, string, int) (access.SearchPage, error)
+	get               func(context.Context, access.TrustedIdentity, string) (access.Person, error)
+	end               func(context.Context, access.TrustedIdentity, string) error
+	search            func(context.Context, access.TrustedIdentity, string, int) (access.SearchPage, error)
+	createUser        func(context.Context, access.TrustedIdentity, access.CreateUserRequest) (string, error)
+	setPassword       func(context.Context, access.TrustedIdentity, string, string) error
+	disableCredential func(context.Context, access.TrustedIdentity, string) error
 }
 
 func (s adminStub) GetManagedPerson(ctx context.Context, id access.TrustedIdentity, target string) (access.Person, error) {
@@ -44,6 +47,18 @@ func (s adminStub) EndMembership(ctx context.Context, id access.TrustedIdentity,
 
 func (s adminStub) SearchManagedPeople(ctx context.Context, id access.TrustedIdentity, query string, limit int) (access.SearchPage, error) {
 	return s.search(ctx, id, query, limit)
+}
+
+func (s adminStub) CreateUser(ctx context.Context, id access.TrustedIdentity, req access.CreateUserRequest) (string, error) {
+	return s.createUser(ctx, id, req)
+}
+
+func (s adminStub) SetUserPassword(ctx context.Context, id access.TrustedIdentity, target, password string) error {
+	return s.setPassword(ctx, id, target, password)
+}
+
+func (s adminStub) DisableUserCredential(ctx context.Context, id access.TrustedIdentity, target string) error {
+	return s.disableCredential(ctx, id, target)
 }
 
 func verified(_ context.Context, token string) (VerifiedIdentity, error) {
@@ -61,6 +76,13 @@ func testAdmin() adminStub {
 		end: func(context.Context, access.TrustedIdentity, string) error { return nil },
 		search: func(context.Context, access.TrustedIdentity, string, int) (access.SearchPage, error) {
 			return access.SearchPage{People: []access.SearchPerson{}}, nil
+		},
+		createUser: func(context.Context, access.TrustedIdentity, access.CreateUserRequest) (string, error) {
+			return targetUserID, nil
+		},
+		setPassword: func(context.Context, access.TrustedIdentity, string, string) error { return nil },
+		disableCredential: func(context.Context, access.TrustedIdentity, string) error {
+			return nil
 		},
 	}
 }
@@ -109,8 +131,8 @@ func TestAdminSearchRejectsMalformedParameters(t *testing.T) {
 		t.Fatalf("malformed encoding accepted: %d %s", res.Code, res.Body.String())
 	}
 	res = httptest.NewRecorder()
-	handler.ServeHTTP(res, adminRequest(http.MethodPost, "/api/v1/admin/users?q=a"))
-	if res.Code != http.StatusMethodNotAllowed || res.Header().Get("Allow") != "GET" {
+	handler.ServeHTTP(res, adminRequest(http.MethodDelete, "/api/v1/admin/users?q=a"))
+	if res.Code != http.StatusMethodNotAllowed || res.Header().Get("Allow") != "GET, POST" {
 		t.Fatalf("wrong search method: %d %s", res.Code, res.Body.String())
 	}
 }
@@ -293,7 +315,7 @@ func TestAdminAuthenticatesBeforeMethodAndPathDispatch(t *testing.T) {
 	}
 	res := httptest.NewRecorder()
 	handler.ServeHTTP(res, adminRequest(http.MethodDelete, "/api/v1/admin/users/"+targetUserID))
-	if res.Code != http.StatusMethodNotAllowed || res.Header().Get("Allow") != "GET" || !strings.Contains(res.Body.String(), `"error_code":"method_not_allowed"`) {
+	if res.Code != http.StatusMethodNotAllowed || res.Header().Get("Allow") != "GET, POST" || !strings.Contains(res.Body.String(), `"error_code":"method_not_allowed"`) {
 		t.Fatalf("authenticated wrong method: %d %s", res.Code, res.Body.String())
 	}
 }
@@ -324,6 +346,152 @@ func TestAdminLogsRejectionsBeforeDomainService(t *testing.T) {
 	for _, code := range []string{"invalid_id", "unexpected_body", "invalid_acting_membership"} {
 		if !strings.Contains(logOutput.String(), `"error_code":"`+code+`"`) {
 			t.Fatalf("missing rejection log for %s: %s", code, logOutput.String())
+		}
+	}
+}
+
+const createUserOrgID = "66666666-6666-4666-8666-666666666666"
+
+func adminJSONRequest(method, path, body string) *http.Request {
+	req := adminRequest(method, path)
+	if body != "" {
+		req.Body = io.NopCloser(strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return req
+}
+
+func TestAdminCreateUserUsesVerifiedIdentityAndReturnsID(t *testing.T) {
+	service := testAdmin()
+	service.createUser = func(_ context.Context, id access.TrustedIdentity, req access.CreateUserRequest) (string, error) {
+		if id != (access.TrustedIdentity{TenantID: tenantID, UserID: actorID, ActingMembershipID: actingID}) {
+			t.Fatalf("wrong identity: %+v", id)
+		}
+		if req.OrganizationID != createUserOrgID || req.GlobalEmployeeNo != "A100" || req.DisplayName != "新同事" || req.Title != "工程师" || req.InitialPassword != "Str0ng-Passw0rd!" {
+			t.Fatalf("wrong request: %+v", req)
+		}
+		return "77777777-7777-4777-8777-777777777777", nil
+	}
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"organization_id":"` + createUserOrgID + `","employee_no":"A100","display_name":"新同事","title":"工程师","initial_password":"Str0ng-Passw0rd!"}`
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, adminJSONRequest(http.MethodPost, "/api/v1/admin/users", body))
+	if res.Code != http.StatusCreated || !strings.Contains(res.Body.String(), `"id":"77777777-7777-4777-8777-777777777777"`) {
+		t.Fatalf("create user response: %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestAdminCreateUserRejectsInvalidRequest(t *testing.T) {
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), testAdmin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct{ body string }{
+		{``},
+		{`not json`},
+		{`{"organization_id":"not-a-uuid","employee_no":"A100","display_name":"新同事"}`},
+		{`{"employee_no":"A100","display_name":"新同事"}`},
+	}
+	for _, tc := range cases {
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, adminJSONRequest(http.MethodPost, "/api/v1/admin/users", tc.body))
+		if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), `"error_code":"invalid_request"`) {
+			t.Fatalf("invalid create body %q: %d %s", tc.body, res.Code, res.Body.String())
+		}
+	}
+}
+
+func TestAdminCreateUserMapsServiceErrors(t *testing.T) {
+	cases := []struct {
+		serviceError error
+		status       int
+		code         string
+	}{
+		{access.ErrInvalidIdentity, http.StatusForbidden, "invalid_identity"},
+		{access.ErrNotFound, http.StatusNotFound, "not_found"},
+		{access.ErrInvalidRequest, http.StatusBadRequest, "invalid_request"},
+		{access.ErrPasswordTooShort, http.StatusBadRequest, "password_too_short"},
+		{access.ErrEmployeeNoTaken, http.StatusConflict, "employee_no_taken"},
+	}
+	for _, tc := range cases {
+		service := testAdmin()
+		service.createUser = func(context.Context, access.TrustedIdentity, access.CreateUserRequest) (string, error) {
+			return "", tc.serviceError
+		}
+		handler, err := HandlerWithAdmin(nil, authFunc(verified), service)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := `{"organization_id":"` + createUserOrgID + `","employee_no":"A100","display_name":"新同事"}`
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, adminJSONRequest(http.MethodPost, "/api/v1/admin/users", body))
+		if res.Code != tc.status || !strings.Contains(res.Body.String(), `"error_code":"`+tc.code+`"`) {
+			t.Fatalf("error %v: %d %s", tc.serviceError, res.Code, res.Body.String())
+		}
+	}
+}
+
+func TestAdminSetPasswordUsesVerifiedIdentity(t *testing.T) {
+	service := testAdmin()
+	service.setPassword = func(_ context.Context, id access.TrustedIdentity, target, password string) error {
+		if id.TenantID != tenantID || id.UserID != actorID || id.ActingMembershipID != actingID || target != targetUserID || password != "Str0ng-Passw0rd!" {
+			t.Fatalf("wrong service input: %+v %s %s", id, target, password)
+		}
+		return nil
+	}
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"password":"Str0ng-Passw0rd!"}`
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, adminJSONRequest(http.MethodPost, "/api/v1/admin/users/"+targetUserID+"/password", body))
+	if res.Code != http.StatusNoContent || res.Body.Len() != 0 {
+		t.Fatalf("set password response: %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestAdminDisableCredentialUsesVerifiedIdentity(t *testing.T) {
+	service := testAdmin()
+	service.disableCredential = func(_ context.Context, id access.TrustedIdentity, target string) error {
+		if id.TenantID != tenantID || id.UserID != actorID || id.ActingMembershipID != actingID || target != targetUserID {
+			t.Fatalf("wrong service input: %+v %s", id, target)
+		}
+		return nil
+	}
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, adminRequest(http.MethodPost, "/api/v1/admin/users/"+targetUserID+"/credential:disable"))
+	if res.Code != http.StatusNoContent || res.Body.Len() != 0 {
+		t.Fatalf("disable credential response: %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestAdminUserActionRoutesRejectBadPathsAndMethods(t *testing.T) {
+	handler, err := HandlerWithAdmin(nil, authFunc(verified), testAdmin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		method, path string
+		status       int
+	}{
+		{http.MethodPost, "/api/v1/admin/users/" + targetUserID + "/unknown", http.StatusNotFound},
+		{http.MethodPost, "/api/v1/admin/users/" + targetUserID, http.StatusNotFound},
+		{http.MethodPost, "/api/v1/admin/users/not-a-uuid/password", http.StatusNotFound},
+		{http.MethodDelete, "/api/v1/admin/users/" + targetUserID + "/password", http.StatusMethodNotAllowed},
+	}
+	for _, tc := range cases {
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, adminRequest(tc.method, tc.path))
+		if res.Code != tc.status {
+			t.Fatalf("%s %s: got %d want %d", tc.method, tc.path, res.Code, tc.status)
 		}
 	}
 }

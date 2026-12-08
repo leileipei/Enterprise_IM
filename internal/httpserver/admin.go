@@ -42,6 +42,9 @@ type AdminService interface {
 	GetManagedPerson(context.Context, access.TrustedIdentity, string) (access.Person, error)
 	SearchManagedPeople(context.Context, access.TrustedIdentity, string, int) (access.SearchPage, error)
 	EndMembership(context.Context, access.TrustedIdentity, string) error
+	CreateUser(context.Context, access.TrustedIdentity, access.CreateUserRequest) (string, error)
+	SetUserPassword(context.Context, access.TrustedIdentity, string, string) error
+	DisableUserCredential(context.Context, access.TrustedIdentity, string) error
 }
 
 // HandlerWithAdmin installs management routes only when both dependencies are
@@ -62,19 +65,26 @@ func HandlerWithAdmin(database Pinger, authenticator Authenticator, admin AdminS
 		}
 		switch {
 		case r.URL.Path == "/api/v1/admin/users":
-			if r.Method != http.MethodGet {
-				w.Header().Set("Allow", http.MethodGet)
+			switch r.Method {
+			case http.MethodGet:
+				searchAdminPeople(w, r, identity, admin)
+			case http.MethodPost:
+				createAdminUser(w, r, identity, admin)
+			default:
+				w.Header().Set("Allow", "GET, POST")
 				rejectAdmin(w, r, http.StatusMethodNotAllowed, "method_not_allowed")
-				return
 			}
-			searchAdminPeople(w, r, identity, admin)
 		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/users/"):
-			if r.Method != http.MethodGet {
-				w.Header().Set("Allow", http.MethodGet)
+			if r.Method == http.MethodGet {
+				getAdminPerson(w, r, identity, admin)
+				return
+			}
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", "GET, POST")
 				rejectAdmin(w, r, http.StatusMethodNotAllowed, "method_not_allowed")
 				return
 			}
-			getAdminPerson(w, r, identity, admin)
+			dispatchAdminUserAction(w, r, identity, admin)
 		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/memberships/"):
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", http.MethodPost)
@@ -173,6 +183,99 @@ func endAdminMembership(w http.ResponseWriter, r *http.Request, identity access.
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// createAdminUserRequest is the wire shape for provisioning a user. The acting
+// administrator's tenant and identity come from the verified token, never here.
+type createAdminUserRequest struct {
+	OrganizationID  string `json:"organization_id"`
+	EmployeeNo      string `json:"employee_no"`
+	DisplayName     string `json:"display_name"`
+	Title           string `json:"title"`
+	InitialPassword string `json:"initial_password"`
+}
+
+func createAdminUser(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService) {
+	var req createAdminUserRequest
+	if !readJSONBody(w, r, &req) {
+		return
+	}
+	if !validUUID(strings.TrimSpace(req.OrganizationID)) {
+		rejectAdmin(w, r, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	userID, err := admin.CreateUser(r.Context(), identity, access.CreateUserRequest{
+		OrganizationID:   req.OrganizationID,
+		GlobalEmployeeNo: req.EmployeeNo,
+		DisplayName:      req.DisplayName,
+		Title:            req.Title,
+		InitialPassword:  req.InitialPassword,
+	})
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeAdminJSON(w, http.StatusCreated, struct {
+		ID string `json:"id"`
+	}{ID: userID})
+}
+
+// dispatchAdminUserAction routes a POST under /api/v1/admin/users/{id}/... to the
+// credential action named by the trailing segment.
+func dispatchAdminUserAction(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService) {
+	segment := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/users/")
+	userID, action, found := strings.Cut(segment, "/")
+	if !found || !validUUID(userID) {
+		rejectAdmin(w, r, http.StatusNotFound, "not_found")
+		return
+	}
+	switch action {
+	case "password":
+		setAdminPassword(w, r, identity, admin, userID)
+	case "credential:disable":
+		disableAdminCredential(w, r, identity, admin, userID)
+	default:
+		rejectAdmin(w, r, http.StatusNotFound, "not_found")
+	}
+}
+
+func setAdminPassword(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService, userID string) {
+	var body struct {
+		Password string `json:"password"`
+	}
+	if !readJSONBody(w, r, &body) {
+		return
+	}
+	if err := admin.SetUserPassword(r.Context(), identity, userID, body.Password); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func disableAdminCredential(w http.ResponseWriter, r *http.Request, identity access.TrustedIdentity, admin AdminService, userID string) {
+	if err := admin.DisableUserCredential(r.Context(), identity, userID); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// readJSONBody reads a bounded JSON request body into v, writing a 400 and
+// reporting false when the body is missing, oversized, or not valid JSON.
+func readJSONBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 8192))
+	if err != nil || len(body) == 0 {
+		rejectAdmin(w, r, http.StatusBadRequest, "invalid_request")
+		return false
+	}
+	if json.Unmarshal(body, v) != nil {
+		rejectAdmin(w, r, http.StatusBadRequest, "invalid_request")
+		return false
+	}
+	return true
+}
+
 func validUUID(value string) bool { return uuidPattern.MatchString(value) }
 
 func authenticateAdmin(w http.ResponseWriter, r *http.Request, authenticator Authenticator) (access.TrustedIdentity, bool) {
@@ -240,6 +343,12 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeAdminError(w, http.StatusConflict, "conflict")
 	case errors.Is(err, access.ErrInvalidSearch):
 		writeAdminError(w, http.StatusBadRequest, "invalid_search")
+	case errors.Is(err, access.ErrInvalidRequest):
+		writeAdminError(w, http.StatusBadRequest, "invalid_request")
+	case errors.Is(err, access.ErrPasswordTooShort):
+		writeAdminError(w, http.StatusBadRequest, "password_too_short")
+	case errors.Is(err, access.ErrEmployeeNoTaken):
+		writeAdminError(w, http.StatusConflict, "employee_no_taken")
 	default:
 		slog.Error("admin service unavailable", "error", err)
 		writeAdminError(w, http.StatusServiceUnavailable, "unavailable")
