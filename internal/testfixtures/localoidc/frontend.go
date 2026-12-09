@@ -46,7 +46,7 @@ func Frontend(provider http.Handler, upstream *url.URL) (http.Handler, error) {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/oidc/"):
 			provider.ServeHTTP(w, r)
-		case strings.HasPrefix(r.URL.Path, "/api/v1/") || r.URL.Path == "/health/live" || r.URL.Path == "/health/ready":
+		case strings.HasPrefix(r.URL.Path, "/api/v1/") || r.URL.Path == "/health/live" || r.URL.Path == "/health/ready" || r.URL.Path == "/web" || strings.HasPrefix(r.URL.Path, "/web/"):
 			proxy.ServeHTTP(w, r)
 		case r.URL.Path == "/" && r.Method == "GET":
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
