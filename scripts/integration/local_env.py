@@ -151,7 +151,7 @@ class Environment:
     content=tar.extractfile(member).read();target=source/member.name;target.parent.mkdir(mode=0o700,parents=True,exist_ok=True);target.write_bytes(content);target.chmod(0o600);inventory[member.name]=hashlib.sha256(content).hexdigest()
   self.metadata.update(source_commit=self.source,archive_sha256=hashlib.sha256(archive).hexdigest(),source_sha256=inventory,commands=[])
   (self.private/'bin').mkdir(mode=0o700)
-  for role in ['im-local-test-idp','im-api','im-outbox-worker','im-receipt-worker']:
+  for role in ['im-local-test-idp','im-api','im-bootstrap-admin','im-outbox-worker','im-receipt-worker']:
    self.checkpoint();path=self.private/'bin'/role;argv=[str(self.args.go),'build','-o',str(path),'./cmd/'+role];event=run_command('build-'+role,'local-native-env',self.source,argv,source,self.base_env(),self.private/('build-'+role+'.log'),min(self.deadline,time.monotonic()+120),self.registry);self.metadata['commands'].append({'role':role,'actual_exit':event.exit_code,'failures':event.failures,'argv':argv})
    if event.exit_code or event.failures:
     self.checkpoint();raise RuntimeError('local_binary_build_failed')
@@ -202,6 +202,19 @@ class Environment:
   outbox=self.launch('im-outbox-worker',{'IM_DATABASE_URL':dsn,'IM_OUTBOX_REDIS_URL':redis,'IM_OUTBOX_STREAM':stream});receipt=self.launch('im-receipt-worker',{'IM_DATABASE_URL':dsn,'IM_RECEIPT_REDIS_URL':redis,'IM_RECEIPT_STREAM':receipts})
   self.wait_for(lambda:self.redis('GET enterprise-im:outbox:publisher:v1:'+hashlib.sha256(stream.encode()).hexdigest())==['active']);self.mark_ready(outbox);self.wait_for(lambda:self.redis('GET enterprise-im:receipt-outbox:publisher:v1:'+hashlib.sha256(receipts.encode()).hexdigest())==['active']);self.mark_ready(receipt)
   env=with_web_client(native_environment(ready['origin'],Path(ready['ca_cert']),dsn,redis,stream,receipts));env.update(web_environment(ready['origin']));env['IM_HTTP_ADDR']='127.0.0.1:'+str(api_port);api=self.launch('im-api',env);self.wait_for(lambda:self.https('/health/ready') is not None);self.mark_ready(api)
+  # The seed creates people but no administrator, so a freshly started stack has no
+  # way into the management console. Elevate the seeded primary employment -
+  # 00000000-0000-4000-8000-000000000241 is Alice's membership at local-hq in
+  # testdata/local-native-env/seed.sql - through the same one-shot command an
+  # operator runs, over the api role's own DSN: it is NOSUPERUSER and holds no
+  # DELETE, so a successful run also proves the grant is enough. run_command, not
+  # launch, because this exits on its own and wait_for would read that as a crash.
+  bootstrap_env=dict(self.base_env(),**{'IM_BOOTSTRAP_ADMIN_ENABLED':'true','IM_DATABASE_URL':dsn})
+  bootstrap_argv=[str(self.private/'bin/im-bootstrap-admin'),'-tenant','local-im','-membership','00000000-0000-4000-8000-000000000241']
+  event=run_command('bootstrap-admin','local-native-env',self.source,bootstrap_argv,self.private/'source',bootstrap_env,self.private/'bootstrap-admin.log',min(self.deadline,time.monotonic()+60),self.registry)
+  if event.exit_code or event.failures:
+   self.checkpoint();raise RuntimeError('local_bootstrap_admin_failed')
+  self.metadata['commands'].append({'role':'im-bootstrap-admin','actual_exit':event.exit_code,'failures':event.failures,'argv':bootstrap_argv})
   self.wait_for(self.console_ready,30)
   for platform in ['android','ios','macos','windows']:
    config=self.https('/api/v1/native/config?platform='+platform)
