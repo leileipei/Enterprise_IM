@@ -34,7 +34,7 @@ incomplete（macOS/Windows/签名/真机/远端 CI 等剩余门禁的条件与�
    503 认证/审计/数据库不可用（含 JWKS 降级）
 6. 新增 API 遵循 `cmd/im-api/main.go` 的洋葱式 `HandlerWithXxx` 装配分层，
    配置解析失败即启动失败，不允许静默降级
-7. 新迁移按 `db/migrations/` 现有编号顺延（当前至 000026）
+7. 新迁移按 `db/migrations/` 现有编号顺延（当前至 000028）
 
 ## 交付流程
 
