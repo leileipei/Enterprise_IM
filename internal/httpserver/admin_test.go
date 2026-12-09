@@ -51,6 +51,21 @@ type adminStub struct {
 	disableIdentity   func(context.Context, access.TrustedIdentity, string, string, string) error
 	enableIdentity    func(context.Context, access.TrustedIdentity, string, string, string) error
 	listIdentities    func(context.Context, access.TrustedIdentity, string) ([]access.ExternalIdentity, error)
+	listOrgs          func(context.Context, access.TrustedIdentity) ([]access.ManagedOrganization, bool, error)
+	listDepartments   func(context.Context, access.TrustedIdentity, string) ([]access.ManagedDepartment, bool, error)
+	listGrants        func(context.Context, access.TrustedIdentity, string) ([]access.AdminGrantView, bool, error)
+}
+
+func (s adminStub) ListManagedOrganizations(ctx context.Context, id access.TrustedIdentity) ([]access.ManagedOrganization, bool, error) {
+	return s.listOrgs(ctx, id)
+}
+
+func (s adminStub) ListManagedDepartments(ctx context.Context, id access.TrustedIdentity, organizationID string) ([]access.ManagedDepartment, bool, error) {
+	return s.listDepartments(ctx, id, organizationID)
+}
+
+func (s adminStub) ListMembershipAdminGrants(ctx context.Context, id access.TrustedIdentity, membershipID string) ([]access.AdminGrantView, bool, error) {
+	return s.listGrants(ctx, id, membershipID)
 }
 
 func (s adminStub) GetManagedPerson(ctx context.Context, id access.TrustedIdentity, target string) (access.Person, error) {
