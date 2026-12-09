@@ -21,6 +21,7 @@
   <script src="/web/file-search.js" defer></script>
   <script src="/web/device-session.js" defer></script>
   <script src="/web/receipts.js" defer></script>
+  <script src="/web/admin-console.js" defer></script>
   <script src="/web/app.js" defer></script>
 </head>
 <body>
@@ -57,6 +58,7 @@
         <button id="file-policy-upload-open" class="secondary-button hidden" type="button">文件上传策略</button>
         <button id="file-policy-retention-open" class="secondary-button hidden" type="button">文件保留策略</button>
         <button id="audit-open" class="secondary-button hidden" type="button">管理审计查询</button>
+        <button id="admin-console-open" class="secondary-button hidden" type="button">用户与权限管理</button>
         <div class="search-panel">
           <label for="person-query" class="section-heading">查找同事</label>
           <div class="search-row"><input id="person-query" type="search" placeholder="输入姓名，至少 2 个字" autocomplete="off"><button id="search-button" type="button" aria-label="搜索">⌕</button></div>
@@ -246,6 +248,95 @@
       <p id="group-transfer-target" class="microcopy"></p>
       <p id="group-transfer-hint" class="microcopy" role="status"></p>
       <div class="group-create-actions"><button id="group-transfer-cancel" class="secondary-button" type="button">稍后处理</button><button id="group-transfer-discard" class="secondary-button hidden" type="button">放弃待确认</button><button id="group-transfer-confirm" class="primary-button" type="button">确认转让</button><button id="group-transfer-retry" class="primary-button hidden" type="button">重试转让</button></div>
+    </dialog>
+    <dialog id="admin-console-dialog" class="retention-records-dialog" aria-labelledby="admin-console-title" aria-describedby="admin-console-boundary">
+      <div class="retention-records-heading"><div><h2 id="admin-console-title">用户与权限管理</h2><p id="admin-console-context" class="microcopy"></p></div><button id="admin-console-close" class="secondary-button" type="button">关闭</button></div>
+      <p class="microcopy">本页只对集团管理员开放，并且只作用于你当前的任职。每一次写操作之后都会重新读取服务器状态；服务器未明确应答的操作一律显示为“结果待确认”，不代表已生效。</p>
+
+      <div class="section-heading"><span>组织与查找人员</span><span class="tag">读</span></div>
+      <button id="admin-console-organizations-refresh" class="secondary-button" type="button">刷新组织列表</button>
+      <p id="admin-console-organizations-hint" class="microcopy" role="status" aria-live="polite"></p>
+      <form id="admin-console-search-form" class="legal-hold-action-form" novalidate>
+        <label for="admin-console-query">关键词（1～100 字，匹配工号或姓名）</label>
+        <input id="admin-console-query" type="search" autocomplete="off" spellcheck="false" placeholder="输入姓名或工号片段">
+        <div class="group-create-actions"><button id="admin-console-search" class="primary-button" type="submit">查找</button><button id="admin-console-search-refresh" class="secondary-button" type="button">重新查找</button></div>
+      </form>
+      <p id="admin-console-search-hint" class="microcopy" role="status" aria-live="polite"></p>
+      <ul id="admin-console-people" class="retention-records-list" aria-label="人员查找结果"></ul>
+
+      <div class="section-heading"><span>当前人员</span><span class="tag">读</span></div>
+      <button id="admin-console-person-refresh" class="secondary-button" type="button">重新读取此人</button>
+      <p id="admin-console-person-hint" class="microcopy" role="status" aria-live="polite"></p>
+      <ul id="admin-console-person" class="retention-records-list" aria-label="人员详情"></ul>
+      <ul id="admin-console-memberships" class="retention-records-list" aria-label="任职列表"></ul>
+
+      <div class="section-heading"><span>状态流转</span><span class="tag">写</span></div>
+      <label for="admin-console-status-target">目标状态（离职是终态，不可撤销）</label><select id="admin-console-status-target"></select>
+      <div class="group-create-actions"><button id="admin-console-status-apply" class="primary-button" type="button">提交状态变更</button></div>
+      <p id="admin-console-status-hint" class="microcopy" role="status" aria-live="polite"></p>
+
+      <div class="section-heading"><span>口令与凭据</span><span class="tag">写</span></div>
+      <label for="admin-console-password-input">新口令（至少 10 字节；本页不保存、不回显）</label><input id="admin-console-password-input" type="password" autocomplete="new-password">
+      <div class="group-create-actions"><button id="admin-console-password-submit" class="primary-button" type="button">重设口令</button><button id="admin-console-credential-disable" class="secondary-button" type="button">停用口令凭据</button></div>
+      <p id="admin-console-password-hint" class="microcopy" role="status" aria-live="polite"></p>
+
+      <div class="section-heading"><span>新建人员</span><span class="tag">写</span></div>
+      <form id="admin-console-create-form" class="legal-hold-action-form" novalidate>
+        <label for="admin-console-create-organization">所属组织</label><select id="admin-console-create-organization"></select>
+        <label for="admin-console-create-employee">工号（必填，最多 128 字节）</label><input id="admin-console-create-employee" type="text" autocomplete="off">
+        <label for="admin-console-create-name">姓名（必填，最多 200 字）</label><input id="admin-console-create-name" type="text" autocomplete="off">
+        <label for="admin-console-create-title">职务（必填，最多 100 字）</label><input id="admin-console-create-title" type="text" autocomplete="off">
+        <label for="admin-console-create-password">初始口令（留空则不建口令凭据；填写时至少 10 字节）</label><input id="admin-console-create-password" type="password" autocomplete="new-password">
+        <div class="group-create-actions"><button id="admin-console-create-submit" class="primary-button" type="submit">创建人员</button></div>
+      </form>
+      <p id="admin-console-create-hint" class="microcopy" role="status" aria-live="polite"></p>
+
+      <div class="section-heading"><span>新增任职</span><span class="tag">写</span></div>
+      <form id="admin-console-membership-form" class="legal-hold-action-form" novalidate>
+        <label for="admin-console-membership-organization">组织</label><select id="admin-console-membership-organization"></select>
+        <label for="admin-console-membership-title">职务（最多 100 字）</label><input id="admin-console-membership-title" type="text" autocomplete="off">
+        <div class="group-create-actions"><button id="admin-console-membership-submit" class="primary-button" type="submit">新增任职</button></div>
+      </form>
+      <p id="admin-console-membership-hint" class="microcopy" role="status" aria-live="polite"></p>
+
+      <div class="section-heading"><span>管理员授权</span><span class="tag">读 / 写</span></div>
+      <button id="admin-console-grants-refresh" class="secondary-button" type="button">重新读取授权</button>
+      <p id="admin-console-grants-hint" class="microcopy" role="status" aria-live="polite"></p>
+      <ul id="admin-console-grants" class="retention-records-list" aria-label="授权记录"></ul>
+      <label for="admin-console-grant-role">角色</label>
+      <select id="admin-console-grant-role"><option value="">请选择角色</option><option value="group_admin">集团管理员（作用于全集团，不带范围）</option><option value="organization_admin">组织管理员（必须指定范围组织）</option></select>
+      <label for="admin-console-grant-scope">授权范围组织（仅组织管理员需要填写）</label><select id="admin-console-grant-scope"></select>
+      <div class="group-create-actions"><button id="admin-console-grant-submit" class="primary-button" type="button">登记授权</button></div>
+      <p id="admin-console-grant-hint" class="microcopy" role="status" aria-live="polite"></p>
+
+      <div class="section-heading"><span>部门</span><span class="tag">读 / 写</span></div>
+      <label for="admin-console-departments-organization">查看组织</label><select id="admin-console-departments-organization"></select>
+      <button id="admin-console-departments-refresh" class="secondary-button" type="button">重新读取部门</button>
+      <p id="admin-console-departments-hint" class="microcopy" role="status" aria-live="polite"></p>
+      <ul id="admin-console-departments" class="retention-records-list" aria-label="部门列表"></ul>
+      <form id="admin-console-department-create-form" class="legal-hold-action-form" novalidate>
+        <label for="admin-console-department-create-organization">所属组织</label><select id="admin-console-department-create-organization"></select>
+        <label for="admin-console-department-create-code">部门编号（必填，最多 64 字节）</label><input id="admin-console-department-create-code" type="text" autocomplete="off">
+        <label for="admin-console-department-create-name">部门名称（必填，最多 200 字）</label><input id="admin-console-department-create-name" type="text" autocomplete="off">
+        <label for="admin-console-department-create-parent">上级部门 UUID（可留空表示顶级部门）</label><input id="admin-console-department-create-parent" type="text" autocomplete="off" spellcheck="false">
+        <div class="group-create-actions"><button id="admin-console-department-create-submit" class="primary-button" type="submit">创建部门</button></div>
+      </form>
+      <p id="admin-console-department-create-hint" class="microcopy" role="status" aria-live="polite"></p>
+      <label for="admin-console-department-action">选择部门以停用或启用</label><select id="admin-console-department-action"></select>
+      <div class="group-create-actions"><button id="admin-console-department-disable" class="secondary-button" type="button">停用部门</button><button id="admin-console-department-enable" class="secondary-button" type="button">启用部门</button></div>
+      <p id="admin-console-department-action-hint" class="microcopy" role="status" aria-live="polite"></p>
+
+      <div class="section-heading"><span>外部身份绑定</span><span class="tag">读 / 写</span></div>
+      <button id="admin-console-identities-refresh" class="secondary-button" type="button">重新读取外部身份</button>
+      <p id="admin-console-identity-hint" class="microcopy" role="status" aria-live="polite"></p>
+      <ul id="admin-console-identities" class="retention-records-list" aria-label="外部身份绑定"></ul>
+      <label for="admin-console-identity-issuer">签发方 issuer</label><input id="admin-console-identity-issuer" type="text" autocomplete="off" spellcheck="false">
+      <label for="admin-console-identity-subject">主体标识 subject</label><input id="admin-console-identity-subject" type="text" autocomplete="off" spellcheck="false">
+      <div class="group-create-actions"><button id="admin-console-identity-bind" class="primary-button" type="button">绑定外部身份</button></div>
+      <label for="admin-console-identity-action">选择外部身份</label><select id="admin-console-identity-action"></select>
+      <div class="group-create-actions"><button id="admin-console-identity-disable" class="secondary-button" type="button">停用</button><button id="admin-console-identity-enable" class="secondary-button" type="button">启用</button></div>
+
+      <p id="admin-console-boundary" class="microcopy">本页只是管理面读投影与管理写端点的操作界面，不是权限的独立裁判：每次读取与写入都由服务器重新判定你的任职与范围，本页的枚举校验只用于提前拦下明显错误的请求。列表受服务端条数上限限制，提示“已达上限”时该列表不代表全部数据。本页不展示任职部门挂载的编号，因此“结束某条部门挂载”这一操作在此界面不可达，需要在服务端按挂载编号执行；停用部门在仍有未结束挂载时会被服务器拒绝。授权撤销与状态流转中的“离职”都是不可在本页恢复的操作。口令只用于提交，本页不保存、不回显、不写入任何存储。</p>
     </dialog>
   </main>
   <dialog id="devices-dialog" class="group-create-dialog" aria-labelledby="devices-title">

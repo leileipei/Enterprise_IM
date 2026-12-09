@@ -131,6 +131,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		filename, contentType = "assets/retention-policy.js", "text/javascript; charset=utf-8"
 	case "/web/retention.js":
 		filename, contentType = "assets/retention.js", "text/javascript; charset=utf-8"
+	case "/web/admin-console.js":
+		filename, contentType = "assets/admin-console.js", "text/javascript; charset=utf-8"
 	case "/web/style.css":
 		filename, contentType = "assets/style.css", "text/css; charset=utf-8"
 	default:

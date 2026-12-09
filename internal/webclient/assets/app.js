@@ -134,10 +134,11 @@ const retentionContext = () => ({
   title: activeConversation ? element("chat-title").textContent : "",
 });
 let fileCapabilities = Object.freeze({upload_enabled:false,message_send_enabled:false,download_enabled:false,filename_search_enabled:false});
+const adminConsole = new window.AdminConsole(request, retentionContext, () => retentionPolicyEditor.canSwitchContext() && legalHoldRecords.canSwitchContext());
 const retentionPolicyEditor = new window.RetentionPolicyEditor(request, retentionContext, () => legalHoldRecords.canSwitchContext());
 const auditRecords = new window.AuditRecords(request, retentionContext, value => retentionPolicyEditor.validTime(value),
   () => retentionPolicyEditor.canSwitchContext() && legalHoldRecords.canSwitchContext());
-const retentionRecords = new window.RetentionRecords(request, retentionContext, allowed => { retentionPolicyEditor.setAccess(allowed); auditRecords.setAccess(allowed); filePolicy.setAccess(allowed); });
+const retentionRecords = new window.RetentionRecords(request, retentionContext, allowed => { retentionPolicyEditor.setAccess(allowed); auditRecords.setAccess(allowed); filePolicy.setAccess(allowed); adminConsole.setAccess(allowed); });
 const legalHoldRecords = new window.LegalHoldRecords(request, retentionContext, () => retentionPolicyEditor.canSwitchContext());
 const messageSearch = new window.MessageSearch(request, () => ({ ...fileContext(),...retentionContext(), kind: activeConversationKind,filenameSearchEnabled:fileCapabilities.filename_search_enabled }),
   value => retentionPolicyEditor.validTime(value), () => retentionPolicyEditor.canSwitchContext() && legalHoldRecords.canSwitchContext());
@@ -496,7 +497,7 @@ async function request(path, options = {}, needsMembership = true) {
     error.code = errorCode;
     throw error;
   }
-  const data = await response.json();
+  const data = response.status === 204 ? null : await response.json();
   checkIdentity();
   return data;
 }
@@ -717,6 +718,7 @@ function resetChat() {
   auditRecords.contextChanged();
   retentionRecords.contextChanged();
   legalHoldRecords.contextChanged();
+  adminConsole.contextChanged();
   messageSearch.contextChanged();
   crossMessageSearch.contextChanged();
   groupPolicyRecheckNotice = null;
@@ -2382,6 +2384,7 @@ function activateConversation(id) {
   renderGroups();
   retentionRecords.contextChanged();
   legalHoldRecords.contextChanged();
+  adminConsole.contextChanged();
   messageSearch.contextChanged();
   crossMessageSearch.contextChanged();
   syncMessages().catch(report);
@@ -2413,6 +2416,7 @@ function activateGroupHistory(id) {
   renderGroups();
   retentionRecords.contextChanged();
   legalHoldRecords.contextChanged();
+  adminConsole.contextChanged();
   messageSearch.contextChanged();
   crossMessageSearch.contextChanged();
   syncMessages().catch(report);
