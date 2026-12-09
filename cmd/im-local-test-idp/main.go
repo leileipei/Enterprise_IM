@@ -33,6 +33,10 @@ type RuntimeConfig struct {
 	Listen       string `json:"listen"`
 	Upstream     string `json:"upstream"`
 	LeaseSeconds int    `json:"lease_seconds"`
+	// WebClient opts this identity source into serving the admin console browser
+	// login. It stays explicit so a stack that has no console cannot gain a
+	// login path by accident.
+	WebClient bool `json:"web_client"`
 }
 type Ready struct {
 	Owner         string    `json:"owner"`
@@ -81,7 +85,7 @@ func uniqueConfigKeys(data []byte) bool {
 	if e != nil || token != json.Delim('{') {
 		return false
 	}
-	allowed := map[string]bool{"owner": true, "source": true, "private_dir": true, "listen": true, "upstream": true, "lease_seconds": true}
+	allowed := map[string]bool{"owner": true, "source": true, "private_dir": true, "listen": true, "upstream": true, "lease_seconds": true, "web_client": true}
 	seen := map[string]bool{}
 	for decoder.More() {
 		token, e = decoder.Token()
@@ -145,6 +149,10 @@ func run(parent context.Context, args []string, stdout io.Writer) error {
 			c.RedirectURI = "http://127.0.0.1/oauth/callback"
 		}
 		clients[id] = c
+	}
+	if cfg.WebClient {
+		// The console logs back into this same origin, which proxies /web/ to the API.
+		clients[localoidc.WebClientID] = localoidc.Client{ID: localoidc.WebClientID, RedirectURI: origin + "/web/"}
 	}
 	audit := log.New(stdout, "", 0)
 	observe := func(event localoidc.SelectionObservation) {
