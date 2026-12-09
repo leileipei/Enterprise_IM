@@ -58,6 +58,12 @@ type AdminService interface {
 	DisableExternalIdentity(context.Context, access.TrustedIdentity, string, string, string) error
 	EnableExternalIdentity(context.Context, access.TrustedIdentity, string, string, string) error
 	ListExternalIdentities(context.Context, access.TrustedIdentity, string) ([]access.ExternalIdentity, error)
+	// The three directory reads below back the management console. Each returns
+	// a truncation flag alongside its items so a caller can never mistake a
+	// capped page for the whole directory.
+	ListManagedOrganizations(context.Context, access.TrustedIdentity) ([]access.ManagedOrganization, bool, error)
+	ListManagedDepartments(context.Context, access.TrustedIdentity, string) ([]access.ManagedDepartment, bool, error)
+	ListMembershipAdminGrants(context.Context, access.TrustedIdentity, string) ([]access.AdminGrantView, bool, error)
 }
 
 // HandlerWithAdmin installs management routes only when both dependencies are
@@ -159,6 +165,17 @@ func HandlerWithAdmin(database Pinger, authenticator Authenticator, admin AdminS
 				return
 			}
 			grantAdminRole(w, r, identity, admin)
+		// The management console's read projections live under their own
+		// namespace. Every existing /organizations, /departments and /grants
+		// route is a write with a gate that pins its method handling, so adding
+		// reads there would mean editing those gates.
+		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/directory/"):
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", http.MethodGet)
+				rejectAdmin(w, r, http.StatusMethodNotAllowed, "method_not_allowed")
+				return
+			}
+			dispatchAdminDirectory(w, r, identity, admin)
 		case strings.HasPrefix(r.URL.Path, "/api/v1/admin/grants/"):
 			if r.Method != http.MethodPost {
 				w.Header().Set("Allow", http.MethodPost)
@@ -743,9 +760,13 @@ type membershipDTO struct {
 	Departments      []departmentDTO `json:"departments"`
 }
 
+// personDTO reports the user's lifecycle status alongside their memberships. A
+// departed or frozen user keeps their membership rows, so the console can show
+// what an account still holds while explaining why it cannot sign in.
 type personDTO struct {
 	ID          string          `json:"id"`
 	DisplayName string          `json:"display_name"`
+	Status      string          `json:"status"`
 	Memberships []membershipDTO `json:"memberships"`
 }
 
@@ -794,7 +815,7 @@ func identityListResponse(identities []access.ExternalIdentity) identityListDTO 
 }
 
 func personResponse(person access.Person) personDTO {
-	result := personDTO{ID: person.ID, DisplayName: person.DisplayName, Memberships: make([]membershipDTO, 0, len(person.Memberships))}
+	result := personDTO{ID: person.ID, DisplayName: person.DisplayName, Status: person.Status, Memberships: make([]membershipDTO, 0, len(person.Memberships))}
 	for _, membership := range person.Memberships {
 		item := membershipDTO{ID: membership.ID, OrganizationID: membership.OrganizationID, OrganizationName: membership.OrganizationName, Title: membership.Title, IsPrimary: membership.IsPrimary, Departments: make([]departmentDTO, 0, len(membership.Departments))}
 		for _, department := range membership.Departments {

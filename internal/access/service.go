@@ -54,6 +54,11 @@ type Membership struct {
 type Person struct {
 	ID          string
 	DisplayName string
+	// Status is the user's lifecycle state (active/frozen/departed). It is
+	// reported even when it is not active, because an administrator managing a
+	// departed user still has to see that the account is frozen or departed;
+	// the membership rows stay visible while the status blocks authentication.
+	Status      string
 	Memberships []Membership
 }
 
@@ -173,7 +178,7 @@ func (s Service) GetManagedPerson(ctx context.Context, id TrustedIdentity, targe
 		return Person{}, deny(ctx, tx, id, "directory_view", "user", targetUserID, "not_visible", at, ErrNotFound)
 	}
 	rows, err := tx.Query(ctx, `
-SELECT u.display_name, m.id, m.organization_id, o.name, COALESCE(m.title,''), m.is_primary
+SELECT u.display_name, u.status, m.id, m.organization_id, o.name, COALESCE(m.title,''), m.is_primary
 FROM users u
 JOIN user_organizations m ON m.tenant_id=u.tenant_id AND m.user_id=u.id
 JOIN organizations o ON o.tenant_id=m.tenant_id AND o.id=m.organization_id
@@ -186,7 +191,7 @@ ORDER BY m.organization_id, m.id`, id.TenantID, targetUserID, at)
 	person := Person{ID: targetUserID}
 	for rows.Next() {
 		var membership Membership
-		if err := rows.Scan(&person.DisplayName, &membership.ID, &membership.OrganizationID,
+		if err := rows.Scan(&person.DisplayName, &person.Status, &membership.ID, &membership.OrganizationID,
 			&membership.OrganizationName, &membership.Title, &membership.IsPrimary); err != nil {
 			rows.Close()
 			return Person{}, err
