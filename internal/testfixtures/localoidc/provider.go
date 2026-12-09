@@ -67,8 +67,24 @@ var verifier = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 
 const cookieName = "__Host-IMLocalSID"
 
+// WebClientID is the single browser client the local identity source may serve.
+// It exists so the admin console can complete a login on this machine; it is a
+// loopback test principal, never a production registration.
+const WebClientID = "enterprise-im-web"
+
 func loopbackHost(host string) bool {
 	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+// validWebRedirect accepts only the exact loopback HTTPS /web/ callback.
+func validWebRedirect(value string) bool {
+	u, e := url.Parse(value)
+	if e != nil || u.Scheme != "https" || u.Hostname() != "127.0.0.1" || u.User != nil ||
+		u.Path != "/web/" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.String() != value {
+		return false
+	}
+	port, e := strconv.Atoi(u.Port())
+	return e == nil && port >= 1024 && port <= 65535
 }
 func validateIssuer(value string) error {
 	u, e := url.Parse(value)
@@ -97,14 +113,18 @@ func New(cfg Config) (*Provider, error) {
 	if cfg.MaxPending < 1 || cfg.MaxPending > 256 {
 		return nil, errors.New("local state capacity out of range")
 	}
-	if len(cfg.Clients) < 1 || len(cfg.Clients) > 4 || len(cfg.Users) < 1 || len(cfg.Users) > 2 {
+	if len(cfg.Clients) < 1 || len(cfg.Clients) > 5 || len(cfg.Users) < 1 || len(cfg.Users) > 2 {
 		return nil, errors.New("invalid local principals")
 	}
 	clients := make(map[string]Client, len(cfg.Clients))
 	for id, c := range cfg.Clients {
 		mobile := id == "im-android" || id == "im-ios"
 		desktop := id == "im-macos" || id == "im-windows"
-		if id != c.ID || (!mobile && !desktop) || (mobile && (c.Loopback || c.RedirectURI != "com.enterpriseim.client:/oauth/callback")) || (desktop && (!c.Loopback || c.RedirectURI != "http://127.0.0.1/oauth/callback")) {
+		// The admin console is the only browser client: it must come back to the
+		// loopback HTTPS origin that serves /web/, and it is never a loopback
+		// native client, so redirect matching stays a plain string comparison.
+		web := id == WebClientID
+		if id != c.ID || (!mobile && !desktop && !web) || (mobile && (c.Loopback || c.RedirectURI != "com.enterpriseim.client:/oauth/callback")) || (desktop && (!c.Loopback || c.RedirectURI != "http://127.0.0.1/oauth/callback")) || (web && (c.Loopback || !validWebRedirect(c.RedirectURI))) {
 			return nil, errors.New("invalid local public client")
 		}
 		clients[id] = c
@@ -390,6 +410,10 @@ func callbackCSP(redirect string) string {
 	target := redirect
 	if redirect == "com.enterpriseim.client:/oauth/callback" {
 		target = "com.enterpriseim.client:"
+	} else if validWebRedirect(redirect) {
+		// form-action takes a scheme-authority-port source, not a URL with a path.
+		u, _ := url.Parse(redirect)
+		target = u.Scheme + "://" + u.Host
 	}
 	return "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' " + target + "; frame-ancestors 'none'"
 }
