@@ -80,12 +80,46 @@ class LocalEnvironmentRuntimeContractTests(unittest.TestCase):
   m=self.module()
   for origin,db,redis,stream in [('http://127.0.0.1:18443','postgresql://u:p@127.0.0.1:15432/local','redis://:p@127.0.0.1:16379/0','im:other'),('https://customer.invalid:18443','postgresql://u:p@127.0.0.1:15432/local','redis://:p@127.0.0.1:16379/0','im:other'),('https://127.0.0.1:18443','postgresql://u:p@external.invalid:15432/local','redis://:p@127.0.0.1:16379/0','im:other'),('https://127.0.0.1:18443','postgresql://u:p@127.0.0.1:15432/local','redis://:p@external.invalid:16379/0','im:other'),('https://127.0.0.1:18443','postgresql://u:p@127.0.0.1:15432/local','redis://:p@127.0.0.1:16379/0','im:local:messages')]:
    with self.assertRaises(ValueError):m.native_environment(origin,self.ca,db,redis,'im:local:messages',stream)
+ def test_migration_inventory_pins_exact_set_and_content_and_fails_closed_on_drift(self):
+  import hashlib
+  m=self.module();counter=[0]
+  def build(mutate=None):
+   counter[0]+=1;base=self.parent/('mig%d'%counter[0]);base.mkdir()
+   up=base/'000001_init.up.sql';up.write_text('select 1;\n')
+   lock=self.parent/('migrations%d.sha256'%counter[0]);digest=hashlib.sha256(up.read_bytes()).hexdigest()
+   lock.write_text('# pinned\n'+digest+'  000001_init.up.sql\n')
+   if mutate:mutate(base,lock,up)
+   return base,lock
+  self.assertEqual(m.migration_inventory(*build()),['select 1;\n'])
+  cases=[lambda b,l,u:(b/'000002_extra.up.sql').write_text('select 2;\n'),lambda b,l,u:u.write_text('select 9;\n'),lambda b,l,u:u.unlink(),lambda b,l,u:l.write_text('# pinned\n'),lambda b,l,u:l.write_text('# pinned\n'+'a'*64+'  000001_init.up.sql\n'),lambda b,l,u:l.write_text('# pinned\n'+hashlib.sha256(b'select 1;\n').hexdigest()+'  ../000001_init.up.sql\n'),lambda b,l,u:l.write_text('# pinned\n'+'a'*64+'  000001_init.up.sql\n'+'a'*64+'  000001_init.up.sql\n'),lambda b,l,u:l.write_text('# pinned\nnotahexdigest  000001_init.up.sql\n')]
+  for index,mutate in enumerate(cases):
+   with self.subTest(case=index),self.assertRaises(RuntimeError):m.migration_inventory(*build(mutate))
+ def test_real_repository_migration_inventory_matches_its_lock(self):
+  import hashlib
+  m=self.module();repo=Path(__file__).resolve().parents[2]
+  directory=repo/'db/migrations';lock=repo/'testdata/local-native-env/migrations.sha256'
+  statements=m.migration_inventory(directory,lock)
+  pinned=sorted(path.name for path in directory.glob('*.up.sql'))
+  self.assertEqual(len(statements),len(pinned));self.assertTrue(pinned);self.assertTrue(all(text.strip() for text in statements))
+  self.assertEqual(len({hashlib.sha256(text.encode()).hexdigest() for text in statements}),len(statements))
  def test_ready_expiry_accepts_Go_RFC3339Nano_but_rejects_naive_or_invalid_time(self):
   m=self.module();ready={'owner':'a'*32,'source':'b'*40,'origin':'https://127.0.0.1:18443','issuer':'https://127.0.0.1:18443/oidc','ca_cert':str(self.ca),'ca_fingerprint':'c'*64,'expires_at':''}
   for fraction in ['', '.1','.12','.123','.1234','.12345','.123456','.1234567','.12345678','.123456789']:
    with self.subTest(fraction=fraction):m.ready_metadata(dict(ready,expires_at='2026-10-25T00:00:00'+fraction+'Z'),'a'*32,'b'*40)
   for value in ['2026-10-25T00:00:00','2026-10-25','2026-10-25T00:00:00.1234567890Z','2026-13-25T00:00:00Z','2026-10-25T24:00:00Z']:
    with self.subTest(invalid=value),self.assertRaises(ValueError):m.ready_metadata(dict(ready,expires_at=value),'a'*32,'b'*40)
+ def test_web_environment_reuses_trusted_origin_and_extends_allow_list_without_dropping_native(self):
+  m=self.module();native=m.native_environment('https://127.0.0.1:18443',self.ca,'postgresql://local:fixture@127.0.0.1:15432/local','redis://:fixture@127.0.0.1:16379/0','im:local:messages','im:local:receipts')
+  before=dict(native);web=m.with_web_client(dict(native));web.update(m.web_environment('https://127.0.0.1:18443'))
+  self.assertEqual(native,before,'native_environment must stay byte-identical')
+  self.assertEqual(web['IM_OIDC_ALLOWED_CLIENT_IDS'],'im-windows,im-macos,im-android,im-ios,enterprise-im-web')
+  self.assertEqual((web['IM_WEB_ENABLED'],web['IM_WEB_CLIENT_ID'],web['IM_WEB_SCOPE']),('true','enterprise-im-web','openid profile'))
+  self.assertEqual((web['IM_WEB_AUTHORIZATION_URL'],web['IM_WEB_TOKEN_URL']),('https://127.0.0.1:18443/oidc/authorize','https://127.0.0.1:18443/oidc/token'))
+  self.assertEqual(web['IM_WEB_REDIRECT_URL'],'https://127.0.0.1:18443/web/')
+  self.assertEqual(web['SSL_CERT_FILE'],str(self.ca));self.assertEqual(web['IM_DATABASE_URL'],native['IM_DATABASE_URL'])
+  self.assertEqual(m.with_web_client(dict(web))['IM_OIDC_ALLOWED_CLIENT_IDS'],web['IM_OIDC_ALLOWED_CLIENT_IDS'],'merging twice must not duplicate the web client')
+  for bad in ['http://127.0.0.1:18443','https://customer.invalid:18443','https://127.0.0.1:80','https://127.0.0.1:18443/web']:
+   with self.subTest(origin=bad),self.assertRaises(ValueError):m.web_environment(bad)
  def test_ready_metadata_never_imports_secrets_or_foreign_owner(self):
   m=self.module();ready={'owner':'a'*32,'source':'b'*40,'origin':'https://127.0.0.1:18443','issuer':'https://127.0.0.1:18443/oidc','ca_cert':str(self.ca),'ca_fingerprint':'c'*64,'expires_at':'2026-10-25T00:00:00Z'};m.ready_metadata(ready,'a'*32,'b'*40)
   for value in [dict(ready,owner='d'*32),dict(ready,access_token='secret'),dict(ready,ca_fingerprint='short')]:

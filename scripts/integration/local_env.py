@@ -55,6 +55,39 @@ def native_environment(origin,ca,database,redis,stream,receipts):
   prefix='IM_NATIVE_'+platform.upper()+'_';env[prefix+'CLIENT_ID']='im-'+platform;env[prefix+'REFRESH_ENABLED']='true';env[prefix+'REDIRECT_URI']='http://127.0.0.1/oauth/callback' if platform in ['windows','macos'] else 'com.enterpriseim.client:/oauth/callback'
  return env
 
+MIGRATION_NAME=re.compile(r'[0-9]{6}_[a-z0-9_]+\.up\.sql')
+
+def migration_inventory(directory,lock):
+ """Pinned up-migration inventory: exact file set plus per-file content."""
+ pins={}
+ for line in Path(lock).read_text().splitlines():
+  if line.strip() and not line.startswith('#'):
+   digest,name=line.split(None,1);name=name.strip()
+   if not re.fullmatch('[a-f0-9]{64}',digest) or not MIGRATION_NAME.fullmatch(name) or name in pins:raise RuntimeError('fixed_local_migration_inventory_changed')
+   pins[name]=digest
+ migrations=sorted(Path(directory).glob('*.up.sql'))
+ if not migrations or {path.name for path in migrations}!=set(pins):raise RuntimeError('fixed_local_migration_inventory_changed')
+ sql=[]
+ for path in migrations:
+  content=path.read_bytes()
+  if hashlib.sha256(content).hexdigest()!=pins[path.name]:raise RuntimeError('fixed_local_migration_inventory_changed')
+  sql.append(content.decode())
+ return sql
+
+WEB_CLIENT_ID='enterprise-im-web'
+
+def web_environment(origin):
+ """Admin console OAuth config; same loopback origin as the API, opt-in per harness."""
+ _origin(origin)
+ return {'IM_WEB_ENABLED':'true','IM_WEB_AUTHORIZATION_URL':origin+'/oidc/authorize','IM_WEB_TOKEN_URL':origin+'/oidc/token','IM_WEB_CLIENT_ID':WEB_CLIENT_ID,'IM_WEB_REDIRECT_URL':origin+'/web/','IM_WEB_SCOPE':'openid profile'}
+
+def with_web_client(env):
+ """Append the web client to the OIDC allow list, preserving every native entry."""
+ allowed=env['IM_OIDC_ALLOWED_CLIENT_IDS'].split(',')
+ if WEB_CLIENT_ID not in allowed:allowed=allowed+[WEB_CLIENT_ID]
+ env['IM_OIDC_ALLOWED_CLIENT_IDS']=','.join(allowed)
+ return env
+
 def ready_metadata(value,owner,source):
  keys={'owner','source','origin','issuer','ca_cert','ca_fingerprint','expires_at'}
  if not isinstance(value,dict) or set(value)!=keys or value.get('owner')!=owner or value.get('source')!=source or not isinstance(value.get('ca_fingerprint'),str) or not re.fullmatch('[a-f0-9]{64}',value['ca_fingerprint']):raise ValueError('foreign_identity_ready_metadata')
@@ -161,16 +194,15 @@ class Environment:
   if hashlib.sha256(der).hexdigest()!=ready['ca_fingerprint']:raise RuntimeError('local_CA_fingerprint_mismatch')
   self.public.update(ready);self.save();self.tls=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT);self.tls.load_verify_locations(cafile=ready['ca_cert']);self.wait_for(lambda:self.https('/oidc/keys') is not None);self.mark_ready(idp)
   schema='im_local_'+self.owner;role='im_local_'+self.owner+'_api';self.schema=schema;sql='CREATE EXTENSION btree_gist WITH SCHEMA public; CREATE SCHEMA '+schema+'; SET search_path TO '+schema+',public;\n'
-  migrations=sorted((self.private/'source/db/migrations').glob('*.up.sql'))
-  if len(migrations)!=26:raise RuntimeError('fixed_local_migration_inventory_changed')
-  for migration in migrations:sql+=migration.read_text()+'\n'
+  for statement in migration_inventory(self.private/'source/db/migrations',self.private/'source/testdata/local-native-env/migrations.sha256'):sql+=statement+'\n'
   psql=['exec','-i',pgstate['id'],'psql','-X','-v','ON_ERROR_STOP=1','-U','postgres','-d','enterprise_im_local'];self.docker(psql,input=sql)
   seed=(self.private/'source/testdata/local-native-env/seed.sql').read_text();self.docker([*psql,'-v','issuer='+ready['issuer']],input='SET search_path TO '+schema+',public;\n'+seed)
   grants="CREATE ROLE "+role+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+self.secret_values[2]+"'; GRANT CONNECT ON DATABASE enterprise_im_local TO "+role+"; GRANT USAGE ON SCHEMA "+schema+" TO "+role+"; GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA "+schema+" TO "+role+"; GRANT USAGE ON ALL SEQUENCES IN SCHEMA "+schema+" TO "+role+"; GRANT DELETE ON "+schema+".native_oauth_request_windows,"+schema+".device_sync_proofs TO "+role+";"
   self.docker(psql,input=grants);dsn='postgresql://'+role+':'+self.secret_values[2]+'@127.0.0.1:'+str(pgstate['port'])+'/enterprise_im_local?'+urlencode({'sslmode':'disable','search_path':schema+',public'});redis='redis://:'+self.secret_values[1]+'@127.0.0.1:'+str(rdstate['port'])+'/0';stream='im:local:'+self.owner+':messages';receipts='im:local:'+self.owner+':receipts'
   outbox=self.launch('im-outbox-worker',{'IM_DATABASE_URL':dsn,'IM_OUTBOX_REDIS_URL':redis,'IM_OUTBOX_STREAM':stream});receipt=self.launch('im-receipt-worker',{'IM_DATABASE_URL':dsn,'IM_RECEIPT_REDIS_URL':redis,'IM_RECEIPT_STREAM':receipts})
   self.wait_for(lambda:self.redis('GET enterprise-im:outbox:publisher:v1:'+hashlib.sha256(stream.encode()).hexdigest())==['active']);self.mark_ready(outbox);self.wait_for(lambda:self.redis('GET enterprise-im:receipt-outbox:publisher:v1:'+hashlib.sha256(receipts.encode()).hexdigest())==['active']);self.mark_ready(receipt)
-  env=native_environment(ready['origin'],Path(ready['ca_cert']),dsn,redis,stream,receipts);env['IM_HTTP_ADDR']='127.0.0.1:'+str(api_port);api=self.launch('im-api',env);self.wait_for(lambda:self.https('/health/ready') is not None);self.mark_ready(api)
+  env=with_web_client(native_environment(ready['origin'],Path(ready['ca_cert']),dsn,redis,stream,receipts));env.update(web_environment(ready['origin']));env['IM_HTTP_ADDR']='127.0.0.1:'+str(api_port);api=self.launch('im-api',env);self.wait_for(lambda:self.https('/health/ready') is not None);self.mark_ready(api)
+  self.wait_for(self.console_ready,30)
   for platform in ['android','ios','macos','windows']:
    config=self.https('/api/v1/native/config?platform='+platform)
    if not isinstance(config,dict) or config.get('client_id')!='im-'+platform:raise RuntimeError('native_public_config_mismatch')
@@ -182,6 +214,12 @@ class Environment:
     if response.status!=200 or len(data)>65536:return None
     return json.loads(data)
   except Exception:return None
+ def console_ready(self):
+  """The shipped admin console must be reachable over the same trusted loopback origin."""
+  try:
+   with urlopen(self.public['origin']+'/web/',context=self.tls,timeout=2) as response:
+    return response.status==200 and 'text/html' in (response.headers.get('Content-Type') or '')
+  except Exception:return False
  def close(self):
   if self.public is None:return []
   failures=[]
