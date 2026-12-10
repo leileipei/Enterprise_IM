@@ -4,13 +4,24 @@
 // (localauth.AuthenticatedIdentity), and Authenticator verifies such a token and
 // maps it to the httpserver identity the protected-route middleware consumes.
 //
-// This increment is a building block only. Nothing in the running server issues
-// or accepts these tokens yet: the HTTP login endpoint that calls localauth.Login
-// and then Signer.Issue, the composition of local and OIDC authenticators behind
-// httpserver.Authenticator, edge rate limiting, and the authentication-audit
-// design all land in the following increment. Verification here is stateless —
-// signature, issuer, audience, and time claims — and does not re-check the
-// account's current lockout/disabled state; that re-validation is deferred.
+// Tokens are wired into the running server: cmd/im-api composes the local and
+// OIDC authenticators, and the local login endpoint calls localauth.Login and
+// then Signer.Issue.
+//
+// Verification here is stateless — signature, issuer, audience, and time claims
+// — and deliberately does not query the database. The account lifecycle
+// re-check happens one level down, at authorization: the management surface
+// resolves its grant through access.Service.resolve, and the self-context route
+// through policystore.Service.GetSelfContext, both of which require tenant,
+// user, membership, organization and legal entity to be 'active' inside the
+// request transaction. A frozen or departed account therefore loses access on
+// its next request even though its outstanding token still verifies, and
+// restoring the account restores access without re-issuing a token. Keeping the
+// check inside the transaction rather than in the authenticator is what lets it
+// observe a membership or grant that ends while the request waits.
+//
+// admin_realdb_lifecycle_test.go gates all of this at runtime. Do not read the
+// stateless verification above as "a frozen account keeps working".
 //
 // Local and OIDC tokens are kept distinct by issuer: each Authenticator enforces
 // its own configured issuer, so a token minted for one provider is rejected by
