@@ -185,6 +185,42 @@ func TestFileDownloadHTTPMethods(t *testing.T) {
 		t.Fatal("GET intercepted", w.Code, w.Body.String())
 	}
 }
+
+// A malformed X-Acting-Membership-ID is a request-shape error, not an expired
+// appointment: the header is missing, repeated, or not a UUID. It must answer
+// 400 invalid_acting_membership — the same code admin.go and devices.go already
+// use for the identical guard — and must never reach the download service.
+func TestFileDownloadHTTPRejectsMalformedActingMembership(t *testing.T) {
+	r := &downloadHTTPRepo{data: []byte("secret payload"), name: "报告.txt"}
+	h := downloadHTTPHandler(t, r, authFunc(downloadHTTPAuth))
+	for _, tc := range []struct {
+		name  string
+		setup func(*http.Request)
+	}{
+		{"missing", func(req *http.Request) { req.Header.Del("X-Acting-Membership-ID") }},
+		{"duplicate", func(req *http.Request) { req.Header.Add("X-Acting-Membership-ID", actingID) }},
+		{"not_uuid", func(req *http.Request) { req.Header.Set("X-Acting-Membership-ID", "not-a-uuid") }},
+	} {
+		req := downloadHTTPReq("GET")
+		tc.setup(req)
+		w := &downloadHTTPWriter{ResponseRecorder: httptest.NewRecorder()}
+		if aborted := downloadHTTPServe(h, w, req); aborted {
+			t.Fatal(tc.name, "handler aborted")
+		}
+		if w.Code != 400 {
+			t.Fatal(tc.name, w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), `"error_code":"invalid_acting_membership"`) {
+			t.Fatal(tc.name, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), "invalid_identity") {
+			t.Fatal(tc.name, "请求头畸形被误报为任职失效", w.Body.String())
+		}
+	}
+	if r.prepares != 0 {
+		t.Fatal("畸形任职头不得触达下载服务", r.prepares)
+	}
+}
 func TestFileDownloadDispositionSafety(t *testing.T) {
 	for _, name := range []string{"中文报告.txt", strings.Repeat("x", 255), "../../secret.txt", "evil\r\nInjected: yes.txt", strings.Repeat("x", 256), "invalid\x00.txt"} {
 		t.Run(name, func(t *testing.T) {
