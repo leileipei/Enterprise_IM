@@ -114,7 +114,7 @@ func HandlerWithFileDownload(next http.Handler, auth Authenticator, svc FileDown
 		}
 		memberships := r.Header.Values("X-Acting-Membership-ID")
 		if len(memberships) != 1 || !validUUID(memberships[0]) {
-			writeAdminError(w, 400, "invalid_identity")
+			writeAdminError(w, 400, "invalid_acting_membership")
 			return
 		}
 		id := access.TrustedIdentity{TenantID: strings.ToLower(verified.TenantID), UserID: strings.ToLower(verified.UserID), ActingMembershipID: strings.ToLower(memberships[0])}
