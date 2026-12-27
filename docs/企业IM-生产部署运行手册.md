@@ -20,9 +20,9 @@ iOS / macOS / Windows）的签名、公证与发行是**独立门禁**，不在�
 | `deploy/migrate.sh` | 按序执行 `db/migrations/*.up.sql`（仅限全新库） |
 | `deploy/docker-compose.yml` | 全栈编排：postgres / redis / migrate / api / outbox-worker，及可选 profile Worker |
 
-镜像内含 8 个二进制：`im-api`、`im-outbox-worker`、`im-receipt-worker`、
+镜像内含 9 个二进制，包括 `im-api`、`im-outbox-worker`、`im-receipt-worker`、
 `im-retention-worker`、`im-file-worker`、`im-file-cleaner`、`im-import-compare`、
-`im-import-preflight`。测试专用的 `im-local-test-idp` **不**打入镜像。
+`im-import-preflight` 和 `im-bootstrap-admin`。测试专用的 `im-local-test-idp` **不**打入镜像。
 
 ---
 
@@ -43,7 +43,7 @@ iOS / macOS / Windows）的签名、公证与发行是**独立门禁**，不在�
 
 | # | 检查点 | 未就绪时的行为 | 需要谁提供 |
 | --- | --- | --- | --- |
-| C1 | 客户 OIDC/SSO：issuer、audience、JWKS URL、回调注册、client_id | `IM_OIDC_ENABLED` 留空 → 仅健康探针，受保护 API 全部 404 | 客户 |
+| C1 | 客户 OIDC/SSO：issuer、audience、JWKS URL、回调注册、client_id | `IM_OIDC_ENABLED` 留空且本地认证关闭时仅提供默认探针，受保护 API 不挂载 | 客户 |
 | C2 | 生产域名 + TLS 证书（HTTPS/WSS 反向代理） | 不应明文暴露；Web 登录要求精确 HTTPS 回调 | 客户 |
 | C3 | 客户环境 PostgreSQL / Redis / S3 实例与最小权限凭据 | 无 | 客户 / DBA |
 | C4 | 真实组织 / 人员数据导入（受控追加导入或身份管理流程） | 无业务数据 | 客户 |
@@ -75,7 +75,7 @@ docker build -f deploy/Dockerfile -t enterprise-im-backend:<tag> .
 | `IM_DATABASE_URL` | 是 | PostgreSQL DSN；生产须显式主机/端口/库/用户，`sslmode=verify-full` + 显式证书路径 |
 | `IM_HTTP_ADDR` | 否 | 监听地址，默认 `:8080` |
 | `IM_METRICS_ENABLED` | 否 | `true` 暴露 `GET /metrics`（Prometheus 文本格式，仅进程/运行时指标）；缺省/`false` 返回 404 |
-| `IM_OIDC_ENABLED` | 启用 IM 时必填 | `true` 才挂载受保护 API；缺省/`false` 仅健康探针 |
+| `IM_OIDC_ENABLED` | 启用 Web 时必填 | 启用 OIDC 身份源。本地认证可以单独启用，见第 6.5 节 |
 | `IM_OIDC_ISSUER` / `IM_OIDC_AUDIENCE` / `IM_OIDC_JWKS_URL` / `IM_OIDC_ALLOWED_CLIENT_IDS` | 启用 OIDC 时必填 | 见 C1 |
 | `IM_MESSAGE_RATE_PER_SECOND` | 否 | 每用户每秒发送上限，默认 10，范围 1～10000 |
 | `IM_REALTIME_REDIS_URL` | 实时通知时必填 | 须同时 `IM_OIDC_ENABLED=true`；`IM_REALTIME_STREAM` 默认与 Outbox 一致 |
@@ -107,7 +107,7 @@ cd deploy
 
 # 6.1 准备环境变量（示例为本地默认，生产须替换为客户值并经 secret 管理注入）
 export IM_IMAGE_TAG=<tag>
-export IM_DB_PASSWORD='<生产密码>'
+: "${IM_DB_PASSWORD:?请先通过受控环境注入数据库口令}"
 # 按需追加 IM_OIDC_* / IM_REALTIME_* 等（见第 5 节）
 
 # 6.2 确认端口空闲（默认 55432 / 16379 / 18080，仅绑定 127.0.0.1）
@@ -132,6 +132,45 @@ docker compose --profile retention up -d  # 需显式 IM_BODY_CLEANER_ENABLED / 
 docker compose --profile files up -d      # 需完整 IM_FILE_* S3/扫描配置
 ```
 
+### 6.5 首任管理员与首次登录
+
+部署前分别确认管理员身份来源和客户端入口。基础 Compose 文件只提供关闭认证的骨架。新增变量须在受控的 Compose 覆盖文件中显式传给对应服务，单纯在宿主机 export 未引用的变量不会传进容器。以下操作只适用于已完成迁移且已有经核实的租户、法人和组织的数据库。空库不能凭部署参数推断真实组织。
+
+1. 确认目标租户没有任何 `admin_grants` 历史记录。撤销过的授权也会阻止再次引导。已有管理员时使用正常授权流程。
+2. 在受控网络中运行镜像内的 `im-bootstrap-admin`。仅为本次命令设置 `IM_BOOTSTRAP_ADMIN_ENABLED=true`，显式注入目标数据库 URL。生产连接须使用验证主机身份的 TLS，另挂载所需的 CA。不要把这个开关或引导口令挂入常驻 API。
+3. 新建账号可使用下面的模板。变量由操作员预先注入，`PASSWORD_FILE` 指向容器外、构建上下文外的受控文件，首行是初始口令，仅授权容器内的 im 用户读取。不要把口令放到命令行。只需绑定已有任职时改用 `-tenant "$TENANT_CODE" -membership "$MEMBERSHIP_ID"`，移除口令文件、挂载及对应环境变量，此模式不会创建凭据。
+
+```sh
+docker run --rm --network "$IM_NETWORK" \
+  -e IM_DATABASE_URL -e IM_BOOTSTRAP_ADMIN_ENABLED=true \
+  --mount "type=bind,src=$PASSWORD_FILE,dst=/run/secrets/initial,readonly" \
+  -e IM_BOOTSTRAP_ADMIN_PASSWORD_FILE=/run/secrets/initial \
+  "$IM_IMAGE" im-bootstrap-admin -tenant "$TENANT_CODE" -organization "$ORG_CODE" \
+  -employee-no "$EMPLOYEE_NO" -display-name "$ADMIN_NAME"
+```
+
+4. 核对管理员授权、引导审计以及预期的凭据记录，撤除临时文件和引导授权。未指定口令文件时不会创建本地登录凭据。外部 OIDC 身份须另行完成用户映射。
+5. 如采用本地认证，为 API 配置 `IM_LOCAL_AUTH_ENABLED=true`、`IM_LOCAL_AUTH_ISSUER`、`IM_LOCAL_AUTH_AUDIENCE`、`IM_LOCAL_AUTH_KEY_ID` 和容器内可读的绝对路径 `IM_LOCAL_AUTH_PRIVATE_KEY_PATH`。私钥仅只读挂载，和 OIDC 并用时使用不同的签发方。通过受控客户端向 HTTPS 的 `POST /api/v1/auth/local/login` 发送 tenant、employee_no、password 三个 JSON 字段，在内存中取 access_token，带 Bearer 调用 `GET /api/v1/me`。核对租户、员工号、任职和 `auth_events`，禁止记录口令、令牌和响应全文。
+6. Web 工作台另需 OIDC。设置 `IM_OIDC_ENABLED=true`、第 5 节的四项 OIDC 参数和 `IM_WEB_ENABLED=true`。配置 HTTPS 的 `IM_WEB_AUTHORIZATION_URL`、`IM_WEB_TOKEN_URL`、`IM_WEB_REDIRECT_URL`，回调精确指向外部 `/web/`。将 `IM_WEB_CLIENT_ID` 列入 `IM_OIDC_ALLOWED_CLIENT_IDS`，scope 包含 openid。使用目标身份源完成授权码与 PKCE 登录，单独验证管理员读取操作。仅本地口令登录成功不能证明此项。
+
+### 6.6 从 26 号迁移基线升级及回退
+
+以下流程只覆盖已核对迁移记录和脚本哈希的 000026 基线。库版本未知、结构漂移或有部分迁移时先停止。保留原镜像、配置、数据库和对象存储恢复点。禁止在存量库上重跑全量迁移或用 down 脚本删除凭据、认证审计。
+
+1. 暂停入口写入及所有 Worker，排空在途事务，记录切换时间。按第 8 节备份，在恢复前对照清单核验 SQL 文件的 SHA-256。还原到独立空候选库，核对表、关键业务行和授权状态。保持原库隔离可回切。
+2. 仅对候选库依次执行下列两个脚本。示例从仓库根目录运行，连接信息通过受控的 PostgreSQL service 文件与独立凭据文件提供，显式配置主机、端口、库名、角色及证书。每个脚本各自提交。任一失败都应停止，保留失败证据，从备份重建干净候选库。
+
+```sh
+set -eu
+psql -X --no-password -d "service=$CANDIDATE_SERVICE" -v ON_ERROR_STOP=1 -f db/migrations/000027_user_credentials.up.sql
+psql -X --no-password -d "service=$CANDIDATE_SERVICE" -v ON_ERROR_STOP=1 -f db/migrations/000028_auth_events.up.sql
+```
+
+3. 复核新增表、约束、授权和样本。使用隔离的候选 API 验证就绪、首次登录、身份和审计。已有管理员不可重复引导。Compose 重新部署时显式指定目标数据库，预先确认依赖已就绪，通过 `docker compose up -d --no-deps api` 避免触发新库 migrate 服务。复核所有 Worker 使用相同目标，验证通过后再逐步恢复。
+4. 开放写入前失败时，停止候选服务，将旧镜像及配置指回未变动的原库，或从已核验备份恢复至另一空库。复核关键业务行、权限和就绪后再恢复入口。若已接收新写入，先重新冻结并保全增量和审计，核对差异并完成经批准的补偿或前向修复，禁止直接覆盖回退。
+
+本地演练从仓库根目录执行 `python3 scripts/test-deploy-rehearsal.py "$IM_IMAGE"`，预先准备已构建的本机镜像、postgres:16-alpine、Docker 和 OpenSSL。脚本不连接现有数据库，使用无外部网络的临时容器，验证新库和升级副本的登录及备份回退。未涵盖真实存量库、生产流量切换、客户 SSO 或对象存储恢复。
+
 ---
 
 ## 7. 部署后验证
@@ -140,7 +179,7 @@ docker compose --profile files up -d      # 需完整 IM_FILE_* S3/扫描配置
 BASE=http://127.0.0.1:18080
 curl -fsS "$BASE/health/live"   >/dev/null && echo "live ok"
 curl -fsS "$BASE/health/ready"  >/dev/null && echo "ready ok"   # 数据库不可达时返回 503
-# 未启用 OIDC 时，受保护路由应全部 404（fail-closed）：
+# 未启用 OIDC 且本地认证关闭时，受保护路由应全部 404（fail-closed）：
 curl -s -o /dev/null -w '%{http_code}\n' "$BASE/api/v1/me"      # 期望 404
 ```
 
@@ -155,13 +194,15 @@ curl -s -o /dev/null -w '%{http_code}\n' "$BASE/api/v1/me"      # 期望 404
 `pg_dump` / `psql` 逻辑备份，需在具备 postgres 客户端工具的环境运行（主机安装
 postgresql-client，或复用 postgres 镜像经 compose 网络访问，示例如下）。
 
+备份和恢复前分别通过受控环境注入对应源库或目标库的 `IM_DATABASE_URL`，确认目标和 TLS 配置，勿在命令中拼入口令。
+
 ### 8.1 备份
 
 ```sh
 # 复用 postgres:16-alpine，经 compose 网络连到 postgres 服务；<project> 为 compose 项目名
 docker run --rm --network <project>_default \
   -v "$PWD/deploy:/deploy:ro" -v "$PWD/backups:/backup" \
-  -e IM_DATABASE_URL="postgres://<user>:<pass>@postgres:5432/<db>?sslmode=disable" \
+  -e IM_DATABASE_URL \
   -e BACKUP_DIR=/backup \
   postgres:16-alpine sh /deploy/backup.sh
 # 产物：<BACKUP_DIR>/enterprise_im-<label>.sql 与同名 .manifest.txt（sha256/大小/耗时）
@@ -174,7 +215,7 @@ docker run --rm --network <project>_default \
 ```sh
 docker run --rm --network <project>_default \
   -v "$PWD/deploy:/deploy:ro" -v "$PWD/backups:/backup" \
-  -e IM_DATABASE_URL="postgres://<user>:<pass>@postgres:5432/<db>?sslmode=disable" \
+  -e IM_DATABASE_URL \
   -e BACKUP_FILE=/backup/enterprise_im-<label>.sql \
   postgres:16-alpine sh /deploy/restore.sh
 ```
