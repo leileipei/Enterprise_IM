@@ -1,12 +1,10 @@
 # P4-31 local integration pins; not production acceptance.
 # Service/scanner/mc pins are also enforced from testdata/file-runtime/versions.lock.
 go = 1.27.1
-# 2026-11-27: host Node runtime re-verified at the pinned codex-runtimes path; exact version check remains mandatory.
-node = 24.22.3
-# 2026-11-27: installed Chrome auto-update re-verified; exact version check remains mandatory.
-# 2026-12-06: Chrome auto-updated past the 11-27 pin; installed build re-verified
-# (Google Chrome 158.0.8127.108) and pin advanced; exact version check remains mandatory.
-chrome = 158.0.8127.108
+# 2026-12-27: re-verified the local Codex Node runtime and installed Chrome.
+# Keep exact matches for the browser probe and the immutable Node snapshot.
+node = 24.24.0
+chrome = 159.0.8154.113
 playwright = 1.62.1
 redis-image = redis@sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499
 # Approved 2026-10-07: same release source rebuild, Go1.27.1 darwin/arm64.

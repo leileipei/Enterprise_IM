@@ -25,9 +25,14 @@ if [ ! -f "$BACKUP_FILE" ]; then
     exit 2
 fi
 
-echo "restore: applying $BACKUP_FILE -> $IM_DATABASE_URL"
+# A libpq parse error may repeat the supplied DSN. Keep both streams private.
+echo "restore: starting"
 start=$(date +%s)
-psql --no-password -v ON_ERROR_STOP=1 -q "$IM_DATABASE_URL" -f "$BACKUP_FILE"
+psql -X --no-password -v ON_ERROR_STOP=1 -q "$IM_DATABASE_URL" -f "$BACKUP_FILE" >/dev/null 2>&1 || {
+    status=$?
+    echo "restore: psql failed (exit $status)" >&2
+    exit "$status"
+}
 end=$(date +%s)
 elapsed=$((end - start))
 

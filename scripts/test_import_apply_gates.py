@@ -38,6 +38,24 @@ class ApplyGateTests(unittest.TestCase):
   one_extra=next(iter(extra))
   with self.assertRaises(ValueError):gates.validate_migration_provenance(names+[one_extra],{**actual,**extra},required_only=True)
   self.assertEqual(set(gates.validate_migration_provenance(names,actual,required_only=False)),set(names))
+ def test_required_integration_pins_both_auth_migrations_only(self):
+  root=Path(__file__).resolve().parents[1]
+  hashes={str(p.relative_to(root)):hashlib_sha(p) for p in
+          (root/'db/migrations').glob('00002[2-8]_*.sql')}
+  self.assertEqual(len(hashes),14)
+  self.assertEqual(gates.validate_migration_provenance(list(hashes),hashes,required_only=True),sorted(hashes))
+  with self.assertRaises(ValueError):
+   gates.validate_migration_provenance(list(hashes),hashes,required_only=False)
+  for name in hashes:
+   if not name.startswith(('db/migrations/000027_', 'db/migrations/000028_')):continue
+   with self.subTest(name=name):
+    with self.assertRaises(ValueError):
+     gates.validate_migration_provenance(list(hashes),{**hashes,name:'0'*64},required_only=True)
+    with self.assertRaises(ValueError):
+     gates.validate_migration_provenance([n for n in hashes if n!=name],hashes,required_only=True)
+  future={**hashes,**{'db/migrations/000029_future.'+direction+'.sql':'0'*64 for direction in ('up','down')}}
+  with self.assertRaises(ValueError):
+   gates.validate_migration_provenance(list(future),future,required_only=True)
  def test_positive(self):self.assertTrue(gates.validate_required_gates(self.events())['required_gates_passed'])
  def test_missing_skip_failure_zero_duplicate_and_cleanup(self):
   for case in ['missing','skip','fail','zero','duplicate','cleanup','command']:

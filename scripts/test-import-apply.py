@@ -42,14 +42,24 @@ ACK='^TestMessageACKUsesPersistedTime$|^TestSendTextMessage|^TestSendGroupTextMe
 # acceptance continues to permit only22. No historical/unknown mutation passes.
 APPROVED_MIGRATION_SHA256 = {'db/migrations/000022_import_batches.down.sql': 'a35d05a03dc7e9cafc740f708bd72ad0259457d3413fe7f71598e360932286b2', 'db/migrations/000022_import_batches.up.sql': 'c19edf084705a7e9362aaf4ad02b4b6b04c8466a90dff4bd738fea1162c9831a', 'db/migrations/000023_devices.down.sql': 'ef86e6c491073bb5f3be70e2f92c209cf2d50c0131145adc40b33a0a1c994afe', 'db/migrations/000023_devices.up.sql': '1d6ff3519601daed12c74e1049ad5e2b389cdcc23bf5c69a863a4299249e60eb', 'db/migrations/000024_message_receipts.down.sql': '5e7e0e4dc841626c9a11a1c7fc275403b7effa99103903881370c65070f294f9', 'db/migrations/000024_message_receipts.up.sql': 'f3824cbe1383e6dba64d5b6db052c54f928aac0692d49c17d88009d4fa88a509', 'db/migrations/000025_receipt_write_rate.down.sql': '7c654a3af1134b8c6be46409ff8bea39bd4f61c6f0a77a951ba77c68dad4e64a', 'db/migrations/000025_receipt_write_rate.up.sql': '0a4c45682cf3f13624293b7f44c8b2a0c97ad89cba96fc276deb06cf849a08eb', 'db/migrations/000026_native_oauth_rate.down.sql': 'e78b0398afc509e2c7e0ca8fc5f2b91555ff5ff1152ec7f1655d0d13cc4ca42f', 'db/migrations/000026_native_oauth_rate.up.sql': '87fe6aab2f21bfdf3d4232f98c6ad8fea7a8baee21d8dc041ecca12968e6efe3'}
 
+# Already merged on main at ed05049. These are repository-integration
+# inputs only; the standalone import gate still accepts just migration 22.
+INTEGRATION_AUTH_MIGRATIONS = {
+ 'db/migrations/000027_user_credentials.down.sql': '5155b9fe895a49ca21389e342f05a0327a56db9e40145f1d2ab08a1f0990e9a7',
+ 'db/migrations/000027_user_credentials.up.sql': '803b9fe581d73e6fd0e7cf75691f3b145c6b3486a90d118252704fb15778993c',
+ 'db/migrations/000028_auth_events.down.sql': '1b90dc57988ad472b10fe093c20cd80f7df8ff8fc6398c5b0bb1405936a9dcf6',
+ 'db/migrations/000028_auth_events.up.sql': 'dabe496cfa2e4e7a9c28f382e51aa8e631a2cbee243d4c98ac21729b2319ea6b',
+}
+
 def validate_migration_provenance(migrations, actual_hashes, *, required_only):
  names=set(migrations)
  import_pair={'db/migrations/000022_import_batches.up.sql','db/migrations/000022_import_batches.down.sql'}
  if len(names)!=len(migrations) or not import_pair<=names:raise ValueError('unexpected production migration changes')
- allowed=set(APPROVED_MIGRATION_SHA256) if required_only else import_pair
+ pinned={**APPROVED_MIGRATION_SHA256,**INTEGRATION_AUTH_MIGRATIONS} if required_only else APPROVED_MIGRATION_SHA256
+ allowed=set(pinned) if required_only else import_pair
  if not names<=allowed:raise ValueError('unexpected production migration changes')
  for name in names:
-  if actual_hashes.get(name)!=APPROVED_MIGRATION_SHA256[name]:raise ValueError('approved production migration hash changed')
+  if actual_hashes.get(name)!=pinned[name]:raise ValueError('approved production migration hash changed')
   counterpart=name.replace('.up.sql','.down.sql') if name.endswith('.up.sql') else name.replace('.down.sql','.up.sql')
   if counterpart not in names:raise ValueError('incomplete production migration pair')
  return sorted(names)

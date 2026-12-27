@@ -48,10 +48,20 @@ final class SyncResult {
 
   // Consumer UI must repaint at the earliest effective body deadline, even
   // when there is no socket hint or poll. This never extends the page lease.
-  Duration? get contentAuthorizationRemaining {
+  Duration? get contentAuthorizationRemaining => _earliestBodyDeadline();
+
+  // Unlike a read grant, an expiry timer must also account for retained rows
+  // which became due since the last prune. Ignore rows replaced by a newer
+  // page or already withdrawn, otherwise mixed deadlines produce a busy loop.
+  Duration? nextRetainedExpiry(bool Function(Seq) retained) =>
+      _earliestBodyDeadline(retained: retained);
+
+  Duration? _earliestBodyDeadline({bool Function(Seq)? retained}) {
     Duration? result;
     for (final message in _page.messages) {
-      if (message.redacted) continue;
+      if (message.redacted || (retained != null && !retained(message.seq))) {
+        continue;
+      }
       final until = message.cacheUntil == _page.serverTime
           ? message.onlineUntil
           : message.cacheUntil;
@@ -60,9 +70,12 @@ final class SyncResult {
           : Duration.zero;
       final content = _clock.remainingFor(message.contentExpiresAt!);
       if (content < remaining) remaining = content;
-      if (_context.session.remaining < remaining)
-        remaining = _context.session.remaining;
-      if (remaining <= Duration.zero) continue;
+      final session = _context.session.remaining;
+      if (session < remaining) remaining = session;
+      if (remaining <= Duration.zero) {
+        if (retained != null) return Duration.zero;
+        continue;
+      }
       if (result == null || remaining < result) result = remaining;
     }
     return result;
