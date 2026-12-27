@@ -35,18 +35,15 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $taskRoot = Join-Path $env:RUNNER_TEMP ('im-desktop-' + [guid]::NewGuid().ToString('N'))
           $taskSdk = Join-Path $taskRoot 'flutter'
-          & git init $taskSdk
-          if ($LASTEXITCODE -ne 0) { throw 'sdk_init_failed' }
-          & git -C $taskSdk remote add origin https://github.com/flutter/flutter.git
-          if ($LASTEXITCODE -ne 0) { throw 'sdk_remote_failed' }
-          & git -C $taskSdk fetch --depth 1 origin e8113bf45620cbeb8aff64947ee4c93e16adb4cf
-          if ($LASTEXITCODE -ne 0) { throw 'sdk_fetch_failed' }
-          & git -C $taskSdk checkout --detach e8113bf45620cbeb8aff64947ee4c93e16adb4cf
-          if ($LASTEXITCODE -ne 0) { throw 'sdk_checkout_failed' }
+          # Flutter needs version metadata. Verify the exact source before running it.
+          & git clone --depth 1 --branch 3.47.3 https://github.com/flutter/flutter.git $taskSdk
+          if ($LASTEXITCODE -ne 0) { throw 'sdk_clone_failed' }
+          $taskHead = & git -C $taskSdk rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $taskHead -ne 'e8113bf45620cbeb8aff64947ee4c93e16adb4cf') {
+            throw 'sdk_source_mismatch'
+          }
           "IM_FLUTTER_SDK=$taskSdk" >> $env:GITHUB_ENV
           "PUB_CACHE=$(Join-Path $taskRoot 'pub-cache')" >> $env:GITHUB_ENV
-          $taskNamespace = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
-          "IM_VAULT_PROBE_ID=$taskNamespace" >> $env:GITHUB_ENV
       - name: Resolve fixed lock, shared tests, analyzer and release build
         shell: pwsh
         run: |
@@ -58,7 +55,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'pub_lock_failed' }
             & $taskFlutter test --no-pub
             if ($LASTEXITCODE -ne 0) { throw 'shared_tests_failed' }
-            & $taskFlutter analyze --fatal-infos
+            & $taskFlutter analyze --no-pub --fatal-infos
             if ($LASTEXITCODE -ne 0) { throw 'analysis_failed' }
           } finally { Pop-Location }
           & ./scripts/build-client-windows.ps1 -FlutterSdk $env:IM_FLUTTER_SDK
@@ -74,6 +71,9 @@ jobs:
           $taskFlutter = Join-Path $env:IM_FLUTTER_SDK 'bin/flutter.bat'
           & $taskFlutter test integration_test/desktop_lifecycle_test.dart -d windows --no-pub
           if ($LASTEXITCODE -ne 0) { throw 'native_loopback_failed' }
+          # Only schedule verification once the vault write can actually start.
+          $env:IM_VAULT_PROBE_ID = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
+          "IM_VAULT_PROBE_ID=$env:IM_VAULT_PROBE_ID" >> $env:GITHUB_ENV
           & $taskFlutter test integration_test/secure_storage_test.dart -d windows --no-pub "--dart-define=IM_VAULT_PROBE_ID=$env:IM_VAULT_PROBE_ID" --dart-define=IM_VAULT_PROBE_PHASE=write
           if ($LASTEXITCODE -ne 0) { throw 'native_vault_write_failed' }
       - name: Restarted vault verify and owned-record deletion
