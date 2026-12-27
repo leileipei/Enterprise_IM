@@ -7,7 +7,9 @@ void main() {
   Future<(Directory, Directory, Directory)> setup() async {
     final root = await Directory.systemTemp.createTemp('im-system-alias-');
     addTearDown(() => root.delete(recursive: true));
-    final target = await Directory('${root.path}/data').create();
+    // Windows junctions store native separators. Construct the trusted
+    // fixture target in native form without resolving the alias under test.
+    final target = await Directory.fromUri(root.uri.resolve('data')).create();
     final alias = Directory('${root.path}/user-zero');
     await Link(alias.path).create(target.path);
     return (root, target, alias);

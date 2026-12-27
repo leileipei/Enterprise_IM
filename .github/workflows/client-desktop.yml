@@ -53,6 +53,9 @@ jobs:
           try {
             & $taskFlutter pub get --enforce-lockfile
             if ($LASTEXITCODE -ne 0) { throw 'pub_lock_failed' }
+            $opensslDir = Join-Path $env:ProgramFiles 'Git\usr\bin'
+            if (!(Test-Path "$opensslDir\openssl.exe")) { throw 'openssl_missing' }
+            $env:Path = "$env:Path;$opensslDir"
             & $taskFlutter test --no-pub
             if ($LASTEXITCODE -ne 0) { throw 'shared_tests_failed' }
             & $taskFlutter analyze --no-pub --fatal-infos
