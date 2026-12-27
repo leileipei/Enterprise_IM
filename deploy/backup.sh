@@ -37,9 +37,14 @@ if [ -e "$OUT" ]; then
     exit 3
 fi
 
-echo "backup: dumping $IM_DATABASE_URL -> $OUT"
+# A libpq parse error may repeat the supplied DSN. Keep both streams private.
+echo "backup: starting"
 start=$(date +%s)
-pg_dump --no-password --format=plain --file="$OUT" "$IM_DATABASE_URL"
+pg_dump --no-password --format=plain --file="$OUT" "$IM_DATABASE_URL" >/dev/null 2>&1 || {
+    status=$?
+    echo "backup: pg_dump failed (exit $status)" >&2
+    exit "$status"
+}
 end=$(date +%s)
 elapsed=$((end - start))
 
