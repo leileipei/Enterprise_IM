@@ -48,6 +48,7 @@ final class ConversationView extends ChangeNotifier {
     this.memberships,
     this.activity, {
     RealtimeConnector? connector,
+    Duration Function()? monotonicNow,
     FileWireTransport? fileWire,
     this.sendAllowed = true,
     this.onAuthorizedPage,
@@ -65,7 +66,7 @@ final class ConversationView extends ChangeNotifier {
       },
       guard: () => _active && _synced && activity.foreground,
     );
-    engine = SyncEngine(api, ready.client.store);
+    engine = SyncEngine(api, ready.client.store, now: monotonicNow);
     receipts = ReceiptQueue(
       api,
       activity,
@@ -128,8 +129,10 @@ final class ConversationView extends ChangeNotifier {
         _metadataCancel?.cancel();
         _summaries.clear();
         _unread = null;
+        _prune();
       }
-      _prune();
+      // In the foreground let the expiry callback withdraw due rows and
+      // initiate recovery together, even if the old timer is still queued.
       _armExpiry();
       notifyListeners();
     });
@@ -274,13 +277,20 @@ final class ConversationView extends ChangeNotifier {
     if (!_active) return;
     Duration? earliest;
     for (final result in _results.values.toSet()) {
-      final remaining = result.contentAuthorizationRemaining;
+      final remaining = result.nextRetainedExpiry(
+        (seq) => identical(_results[seq], result),
+      );
       if (remaining != null && (earliest == null || remaining < earliest))
         earliest = remaining;
     }
     if (earliest == null) return;
     final epoch = _epoch;
-    _expiry = Timer(earliest, () {
+    // Dart timers truncate positive fractions of a millisecond. Avoid a
+    // spin before the deadline. Reads still check the grant synchronously.
+    final delay = earliest > Duration.zero && earliest.inMilliseconds == 0
+        ? const Duration(milliseconds: 1)
+        : earliest;
+    _expiry = Timer(delay, () {
       if (!_active || epoch != _epoch) return;
       final retained = _results.length;
       _prune();
