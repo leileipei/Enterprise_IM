@@ -1,13 +1,8 @@
 name: Repository automated gates
 
-# push/PR 自动门禁：Go 构建（readonly）/ vet / 非夹具单元测试子集 + Flutter 固定源共享测试与静态分析。
-# 集成门禁（PostgreSQL/Redis/S3/ClamAV 夹具、容器登记、全仓 race）依赖本地受控夹具环境，
-# 按 AGENTS.md 仍以验收记录具名测试手工执行，不在本 workflow 内。
-#
-# 非夹具绿色子集依据：2026-12-04 在 main cd24eca 的本机裸基线
-# `go test -count=1 -timeout 300s ./...`（无夹具环境，与 CI 一致）：
-# 30 包 ok；internal/policystore、internal/testfixtures、internal/webclient
-# 依赖夹具而红（历史基线，非回归），不列入。新增包须先在本机与 CI 双验证再登记。
+# The original non-fixture subset stays independent. A separate job requires
+# P6 authentication tests, a private PostgreSQL cluster and named browser cases.
+# Redis, S3, ClamAV and full race coverage still require the controlled runner.
 'on':
   pull_request:
     branches: [main]
@@ -78,6 +73,40 @@ jobs:
             ./internal/receiptoutbox \
             ./internal/retention \
             ./internal/testfixtures/localoidc
+
+  required-integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify gate contract and deployment log redaction
+        run: |
+          python3 -m unittest discover -s scripts/tests -p test_ci_required.py -v
+          python3 -m unittest discover -s scripts/tests -p test_deploy_logging.py -v
+          python3 -m unittest discover -s scripts -p 'test_import_*_gates.py' -v
+      - name: Require authentication, database and browser cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$(mktemp -d "$RUNNER_TEMP/im-gate.XXXXXXXX")"
+          pg="$(pg_config --bindir)"
+          export IM_TEST_BROWSER_NODE="$(command -v node)"
+          export CHROMIUM_EXECUTABLE="$(command -v google-chrome)"
+          export NODE_PATH="$root/node_modules"
+          npm install --prefix "$root" --ignore-scripts --no-audit --no-fund playwright@1.62.1
+          # No TCP listener. Only this job can access the private socket.
+          "$pg/initdb" -D "$root/data" -U postgres --auth-local=trust --auth-host=reject >/dev/null
+          "$pg/pg_ctl" -D "$root/data" -l "$root/postgres.log" -o "-c listen_addresses='' -k $root" -w start
+          trap '"$pg/pg_ctl" -D "$root/data" -m fast -w stop' EXIT
+          export IM_TEST_DATABASE_URL="postgresql://postgres@localhost/postgres?host=$root&sslmode=disable"
+          python3 scripts/ci_required.py
 
   flutter-shared-gates:
     runs-on: ubuntu-latest
