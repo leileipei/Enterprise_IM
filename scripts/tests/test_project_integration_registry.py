@@ -37,6 +37,51 @@ class RegistryTests(unittest.TestCase):
         self.addCleanup(stop)
         return proc
 
+    def test_darwin_failed_inventory_retains_directory(self):
+        self.registry.recover_containers=False
+        directory=self.root/OWNER
+        stat=directory.stat()
+        self.registry.add(self.Ref('directory',OWNER,str(directory),
+                          {'device':stat.st_dev,'inode':stat.st_ino}))
+        for response in ((1,''),(0,''),(0,'123 S invalid')):
+            with patch.object(sys,'platform','darwin'), \
+                    patch('integration.registry._capture',return_value=response):
+                result=self.registry.cleanup(time.monotonic()+5)
+            self.assertFalse(result.removed)
+            self.assertTrue(directory.exists())
+
+    def test_darwin_transient_access_and_persistent_denial(self):
+        import ctypes
+        import errno
+        from integration import registry
+        def denied(*args):
+            ctypes.set_errno(errno.EPERM)
+            return 0
+        def exited(*args):
+            ctypes.set_errno(errno.ESRCH)
+            return 0
+        with patch.object(registry,'_pidinfo') as query:
+            query.return_value.side_effect=denied
+            with self.assertRaisesRegex(ValueError,'unproven_process_workdir'):
+                registry._darwin_cwd(123)
+            first=iter([denied,exited])
+            query.return_value.side_effect=lambda *args:next(first)(*args)
+            self.assertIsNone(registry._darwin_cwd(123))
+
+    def test_darwin_cwd_without_global_lsof(self):
+        from integration import registry
+        if sys.platform=='darwin':
+            directory=self.root/OWNER/'含 空格'
+            directory.mkdir(mode=0o700)
+            proc=self.sleep(directory)
+            with patch.object(registry,'_capture',side_effect=AssertionError('external lookup')):
+                self.assertEqual(registry._cwd(proc.pid),str(directory))
+            proc.terminate()
+            proc.wait()
+            self.assertIsNone(registry._cwd(proc.pid))
+        else:
+            self.assertEqual(Path(registry._cwd(os.getpid())),Path.cwd())
+
     def test_cancel_between_create_and_register(self):
         # Reserved child directory and actual process identity allow recovery of the gap.
         self.registry.reserve(CHILD)

@@ -1,5 +1,8 @@
 """Private resource ledger; cleanup requires actual identity and ownership."""
+import ctypes
 import datetime
+import errno
+import functools
 import fcntl
 import hashlib
 import json
@@ -9,6 +12,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from .model import CleanupResult, ResourceRef
 
@@ -19,7 +23,61 @@ def _capture(argv):
     return result.returncode,result.stdout
 
 
+@functools.lru_cache(maxsize=1)
+def _pidinfo():
+    query=ctypes.CDLL('/usr/lib/libproc.dylib',use_errno=True).proc_pidinfo
+    query.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_int]
+    query.restype=ctypes.c_int
+    return query
+
+
+def _darwin_cwd(pid):
+    # sys/proc_info.h: PROC_PIDVNODEPATHINFO returns two vnode_info_path
+    # records. Each contains vnode_info followed by a MAXPATHLEN buffer.
+    header=152
+    path_size=1024
+    info=ctypes.create_string_buffer(2*(header+path_size))
+    # During exec the kernel may transiently deny the query. Only ESRCH
+    # proves absence. A persistent denial must block directory removal.
+    query=_pidinfo()
+    for delay in (0,0.01,0.04,0.1):
+        if delay:time.sleep(delay)
+        ctypes.set_errno(0)
+        size=query(pid,9,0,info,len(info))
+        if size!=0 or ctypes.get_errno()!=errno.EPERM:break
+    if size==0 and ctypes.get_errno()==errno.ESRCH:return None
+    path,terminator,_=info.raw[header:header+path_size].partition(b'\0')
+    if size!=len(info) or not terminator or not path.startswith(b'/'):
+        raise ValueError('unproven_process_workdir')
+    return os.fsdecode(path)
+
+
+def _start_epoch(value):
+    return datetime.datetime.strptime(value,'%a %b %d %H:%M:%S %Y').replace(
+        tzinfo=datetime.timezone.utc).timestamp()
+
+
+def _darwin_candidates(root,earliest):
+    # Filter with the same second-resolution start time used for ownership.
+    # Looking up all open files via lsof can block on unrelated mounts.
+    rc,out=_capture(['/bin/ps','-U',str(os.getuid()),'-o','pid=,stat=,lstart='])
+    if rc:raise ValueError('unproven_process_inventory')
+    candidates=[]
+    saw_self=False
+    for line in out.splitlines():
+        number,state,started=line.split(None,2)
+        pid=int(number)
+        if pid==os.getpid():saw_self=True
+        if state.startswith('Z') or _start_epoch(started.strip())<earliest:continue
+        cwd=_cwd(pid)
+        if cwd and Path(cwd).resolve().is_relative_to(root):
+            candidates.append(pid)
+    if not saw_self:raise ValueError('unproven_process_inventory')
+    return candidates
+
+
 def _cwd(pid):
+    if sys.platform=='darwin':return _darwin_cwd(pid)
     proc=Path('/proc')/str(pid)/'cwd'
     if Path('/proc').exists():
         try:return str(proc.resolve(strict=True))
@@ -249,7 +307,10 @@ class Registry:
     def _recover(self,rows):
         known={r['identity'] for r in rows if r['event']=='registered'}
         # Reserved, private child directories prove process ownership in the create/register gap.
-        if Path('/proc').exists():
+        if sys.platform=='darwin':
+            earliest=min(int(r['time']) for r in rows if r['event']=='reserve')
+            candidates=_darwin_candidates(self.root,earliest)
+        elif Path('/proc').exists():
             candidates=[int(p.name) for p in Path('/proc').iterdir() if p.name.isdigit()]
         else:
             _,out=_capture(['/usr/sbin/lsof','-a','-u',str(os.getuid()),'-d','cwd','-Fpn'])
@@ -270,7 +331,7 @@ class Registry:
                 if not f or f['uid']!=os.getuid():continue
                 owned=any(Path(f[k]).is_relative_to(directory) for k in ('workdir','executable_path'))
                 if not owned and not (source_owned and Path(f['workdir']).is_relative_to(source_root)):continue
-                start=datetime.datetime.strptime(f['start_time'],'%a %b %d %H:%M:%S %Y').replace(tzinfo=datetime.timezone.utc).timestamp()
+                start=_start_epoch(f['start_time'])
                 if start<int(reserved['time']):continue
                 self.add(ResourceRef('process',owner,str(pid),f));known.add(str(pid))
             for cid in (self.docker(['ps','-a','--filter','label=im.integration.owner='+owner,'--format','{{.ID}}']) if self.recover_containers else []):
