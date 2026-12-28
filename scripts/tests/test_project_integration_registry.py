@@ -68,6 +68,16 @@ class RegistryTests(unittest.TestCase):
             query.return_value.side_effect=lambda *args:next(first)(*args)
             self.assertIsNone(registry._darwin_cwd(123))
 
+    def test_darwin_inventory_filters_by_effective_uid_before_cwd(self):
+        from integration import registry
+        uid=os.getuid()
+        start='Thu Jan 01 00:00:01 1970'
+        inventory=f'{uid} {os.getpid()} S {start}\n{uid+1} 12 S {start}\n'
+        with patch.object(registry,'_capture',return_value=(0,inventory)), \
+                patch.object(registry,'_cwd',return_value=str(self.root)) as cwd:
+            self.assertEqual(registry._darwin_candidates(self.root,0),[os.getpid()])
+            cwd.assert_called_once_with(os.getpid())
+
     def test_darwin_cwd_without_global_lsof(self):
         from integration import registry
         if sys.platform=='darwin':

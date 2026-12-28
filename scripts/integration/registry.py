@@ -60,12 +60,15 @@ def _start_epoch(value):
 def _darwin_candidates(root,earliest):
     # Filter with the same second-resolution start time used for ownership.
     # Looking up all open files via lsof can block on unrelated mounts.
-    rc,out=_capture(['/bin/ps','-U',str(os.getuid()),'-o','pid=,stat=,lstart='])
+    # Darwin ps -U selects real UID, while process_fingerprint checks
+    # effective UID. Filter on the latter before reading protected paths.
+    rc,out=_capture(['/bin/ps','-A','-o','uid=,pid=,stat=,lstart='])
     if rc:raise ValueError('unproven_process_inventory')
     candidates=[]
     saw_self=False
     for line in out.splitlines():
-        number,state,started=line.split(None,2)
+        uid,number,state,started=line.split(None,3)
+        if int(uid)!=os.getuid():continue
         pid=int(number)
         if pid==os.getpid():saw_self=True
         if state.startswith('Z') or _start_epoch(started.strip())<earliest:continue
