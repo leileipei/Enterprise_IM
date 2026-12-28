@@ -37,7 +37,8 @@ RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -o /out/ \
     ./cmd/im-file-worker \
     ./cmd/im-file-cleaner \
     ./cmd/im-import-compare \
-    ./cmd/im-import-preflight
+    ./cmd/im-import-preflight \
+    ./cmd/im-bootstrap-admin
 
 # ---- runtime stage ---------------------------------------------------------
 FROM alpine:3.20

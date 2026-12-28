@@ -25,3 +25,9 @@ testdata
 scripts/fixtures
 scripts/integration
 scripts/tests
+# Operational secrets must stay outside the build, including build layers.
+deploy/secrets
+**/*.pem
+**/*.key
+**/.env
+**/.env.*
