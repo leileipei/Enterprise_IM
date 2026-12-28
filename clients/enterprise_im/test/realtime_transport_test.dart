@@ -72,7 +72,10 @@ void main() {
         '${root.path}/cert.pem',
       ],
     ]) {
-      final generated = await Process.run('/usr/bin/openssl', args);
+      final generated = await Process.run(
+        Platform.isWindows ? 'openssl.exe' : '/usr/bin/openssl',
+        args,
+      );
       expect(
         generated.exitCode,
         0,
