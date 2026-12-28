@@ -144,6 +144,37 @@ class RegistryTests(unittest.TestCase):
         self.assertTrue(self.registry.cleanup(time.monotonic()+3).removed)
         self.assertIsNone(proc.poll(),'foreign source symlink target was stopped')
 
+    def test_reaped_pid_requires_exact_exit_and_later_external_process(self):
+        from integration import registry
+        self.registry.recover_containers=False
+        proc=self.sleep(self.root/OWNER)
+        pid=str(proc.pid)
+        old=self.fingerprint(proc.pid)
+        detail={'gate':'browser','test':'fixture'}
+        self.registry.write('registered',OWNER,pid,'process',old,detail)
+        proc.terminate()
+        proc.wait()
+        exit_detail=dict(detail,actual_exit='signal:terminated',expected_exit='signal:terminated')
+        future=time.strftime('%a %b %d %H:%M:%S %Y',time.gmtime(time.time()+60))
+        new=dict(old,start_time=future,workdir='/')
+        def verify(actual,removed):
+            with patch.object(registry,'process_fingerprint',return_value=actual), \
+                    patch.object(registry.os,'kill') as kill:
+                result=self.registry.cleanup(time.monotonic()+1)
+            kill.assert_not_called()
+            self.assertEqual(result.removed,removed,result.failures)
+        verify(new,False)
+        self.registry.write('exited',OWNER,pid,'process',dict(old,pgid=-1),exit_detail)
+        verify(new,False)
+        self.registry.write('exited',OWNER,pid,'process',old,dict(exit_detail,test='other'))
+        verify(new,False)
+        self.registry.write('exited',OWNER,pid,'process',old,exit_detail)
+        verify(dict(new,start_time=old['start_time']),False)
+        verify(dict(new,workdir=old['workdir']),False)
+        verify(new,True)
+        self.registry.write('registered',OWNER,pid,'process',old,detail)
+        verify(new,False)
+
     def test_pid_reuse_and_foreign_owner(self):
         self.registry.reserve(CHILD)
         proc=self.sleep(self.root/CHILD)

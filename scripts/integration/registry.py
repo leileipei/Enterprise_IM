@@ -341,10 +341,25 @@ class Registry:
                         self._container_mount_fingerprint(actual['Id'],owner,actual)))
                     known.add(actual['Id'])
 
-    def _stop_process(self,row,deadline):
+    def _proven_pid_reuse(self,row,exited,actual):
+        # The same numeric PID can be recycled during a long run. A different
+        # fingerprint alone never proves the original process was reaped.
+        if not exited or any(row[k]!=exited[k] for k in
+                ('owner','source_commit','kind','identity','fingerprint')):return False
+        detail=exited['detail']
+        if any(not row['detail'].get(k) or row['detail'][k]!=detail.get(k)
+               for k in ('gate','test')):return False
+        if not detail.get('actual_exit') or detail['actual_exit']!=detail.get('expected_exit'):return False
+        if not row['time']<=exited['time']<_start_epoch(actual['start_time']):return False
+        return not any(Path(actual[k]).resolve().is_relative_to(self.root)
+                       for k in ('workdir','executable_path'))
+
+    def _stop_process(self,row,deadline,exited):
         pid=int(row['identity']);expected=row['fingerprint'];actual=process_fingerprint(pid)
         if actual is None:return
-        if actual!=expected or actual['uid']!=os.getuid():raise ValueError('process_identity_mismatch')
+        if actual!=expected or actual['uid']!=os.getuid():
+            if self._proven_pid_reuse(row,exited,actual):return
+            raise ValueError('process_identity_mismatch')
         if not any(Path(actual[k]).resolve().is_relative_to(self.root) for k in ('workdir','executable_path')):
             raise ValueError('process_outside_owned_root')
         # Signal only the verified process; command supervisor owns group cancellation.
@@ -372,12 +387,20 @@ class Registry:
         except (ValueError,OSError,subprocess.SubprocessError) as exc:
             failures.append(str(exc))
         reserved={r['owner'] for r in rows if r['event']=='reserve'}
-        resources={r['identity']:r for r in rows if r['event']=='registered'}
+        resources={}
+        exits={}
+        for record in rows:
+            identity=record['identity']
+            if record['event']=='registered':
+                resources[identity]=record
+                exits.pop(identity,None)
+            elif record['event']=='exited' and record['kind']=='process':
+                exits[identity]=record
         for row in sorted(resources.values(),key=lambda r:r['kind']=='directory'):
             if row['kind']=='directory' and (failures or preserve_directories):continue
             try:
                 if row['owner'] not in reserved:raise ValueError('owner_not_reserved')
-                if row['kind']=='process':self._stop_process(row,deadline)
+                if row['kind']=='process':self._stop_process(row,deadline,exits.get(row['identity']))
                 elif row['kind']=='container':
                     self._stop_container(row,deadline)
                 elif row['kind']=='directory':
