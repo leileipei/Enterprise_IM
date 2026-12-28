@@ -1,4 +1,5 @@
 """Real OS link and HOME/MAIN probes on the caller's newly owned Android AVD."""
+from .android_simulator import app_pid
 import hashlib
 import json
 from pathlib import Path
@@ -44,7 +45,7 @@ def run(sim, flutter, step, client):
     cold = sim.adb('boundary-cold-view', ['shell', shlex.join(view(uri('cold','cold')))]).stdout.decode()
     sim.adb('boundary-cold-diagnostics', ['logcat','-d','-v','brief'])
     launch_text(cold)
-    pid_text = sim.adb('boundary-cold-pid', ['shell','pidof','com.enterpriseim.client']).stdout.decode().strip()
+    pid_text = app_pid(sim.adb,'boundary-cold-pid',sim.configuration['api'])
     if not re.fullmatch(r'\d+',pid_text):raise ValueError('android_boundary_pid_unverified')
     pid = int(pid_text)
     end = time.monotonic() + 45
@@ -69,7 +70,7 @@ def run(sim, flutter, step, client):
         if required and p.returncode:raise RuntimeError('boundary_controller_command_failed')
         return p
     def same_pid():
-        if adb('pid-' + str(len(result['phases'])), ['shell','pidof','com.enterpriseim.client']).stdout.decode().strip() != str(pid):
+        if app_pid(adb,'pid-' + str(len(result['phases'])),sim.configuration['api']) != str(pid):
             raise ValueError('android_boundary_process_changed')
     def controller():
         try:

@@ -181,6 +181,27 @@ class NativeRunnerAdapterTests(unittest.TestCase):
         self.assertEqual(r['platforms']['android']['cases']['launch']['status'],'passed')
         self.assertEqual(r['platforms']['android']['cases']['storage']['status'],'not_run');self.assertEqual(r['platforms']['android']['cases']['receipts']['status'],'not_run')
 
+    def test_api24_release_pid_frame_binds_status_command_and_log(self):
+        from integration.android_simulator import pid_command
+        self.launch_fixture()
+        sim=self.result['simulator']
+        sim['configuration']['api']=24
+        sim['properties']['ro.build.version.sdk']='24'
+        row=next(x for x in sim['commands'] if x['label']=='release-pid')
+        nonce='a'*32
+        row['arguments']=pid_command(nonce)
+        row['argv']=row['argv'][:5]+row['arguments']
+        def record(tag,status):
+            body=f'IM_BEGIN_{tag}\n2468\n\nIM_END_{tag}:{status}\n'.encode()
+            (self.out/'android-release-pid.log').write_bytes(body)
+            row['combined_sha256']=row['stdout_sha256']=sha(body)
+            self.save()
+        for tag,code in [(nonce,255),('b'*32,0)]:
+            record(tag,code)
+            with self.assertRaises(ValueError):self.exported()
+        record(nonce,0)
+        self.exported()
+
     def test_release_launch_changed_log_is_not_hidden_by_true_flags(self):
         self.launch_fixture();(self.out/'android-release-launch.log').write_text('Error: Activity not started')
         with self.assertRaisesRegex(ValueError,'release_log_hash_mismatch'):self.exported()

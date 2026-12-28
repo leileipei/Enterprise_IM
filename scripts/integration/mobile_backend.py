@@ -2,6 +2,7 @@
 Synthetic refresh IdP only; never edits global trust or normal application assets.
 """
 from contextlib import contextmanager
+from .android_simulator import app_pid
 import hashlib
 import json
 import os
@@ -197,7 +198,7 @@ def run_android(repo,args,sim,flutter,step,client):
         rows=re.findall(r'MOBILE_BACKEND_REPORT (\{[^\n]+\})',(sim.out/'backend-driver.log').read_text())
         if len(rows)!=1:raise ValueError('native_backend_report_missing')
         native=json.loads(rows[0])
-        state['native_pid_verified']=sim.adb('backend-pid',['shell','pidof','com.enterpriseim.client']).stdout.decode().strip()==str(native['runtime_pid'])
+        state['native_pid_verified']=app_pid(sim.adb,'backend-pid',sim.configuration['api'])==str(native['runtime_pid'])
         sim.stop_app('backend-final')
     finally:
         try:

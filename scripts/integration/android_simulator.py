@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import socket
 import subprocess
@@ -41,6 +42,35 @@ def simulator_preflight(sdk, runtime, device_type):
 def validate_device(properties, name, configuration):
     if (properties.get('ro.boot.qemu.avd_name') or properties.get('ro.kernel.qemu.avd_name')) != name or properties.get('ro.build.version.sdk') != str(configuration['api']) or properties.get('ro.product.cpu.abi') != configuration['abi'] or properties.get('ro.kernel.qemu') != '1':
         raise ValueError('owned_android_device_identity_mismatch')
+
+
+def pid_command(nonce):
+    # API 24 adb shell can return 255 even with a numeric stdout. Carry
+    # pidof's own status inside exec-out as in the cross-device runner.
+    if not re.fullmatch('[a-f0-9]{32}',nonce):raise ValueError('invalid_pid_nonce')
+    script=(f"printf 'IM_BEGIN_{nonce}\\n'; pidof com.enterpriseim.client; "
+            f"status=$?; printf '\\nIM_END_{nonce}:%s\\n' \"$status\"")
+    return ['exec-out','sh','-c',script]
+
+
+def pid_frame(raw):
+    match=re.fullmatch(rb'IM_BEGIN_([a-f0-9]{32})\n([1-9][0-9]*)\n\nIM_END_\1:0\n',raw)
+    if not match:raise ValueError('unverified_android_pid_frame')
+    return match[1].decode(),match[2].decode()
+
+
+def app_pid(adb,label,api):
+    nonce=secrets.token_hex(16) if api==24 else None
+    args=pid_command(nonce) if nonce else ['shell','pidof','com.enterpriseim.client']
+    response=adb(label,args)
+    if response.returncode or response.stderr:raise ValueError('unverified_android_pid_read')
+    if nonce:
+        observed,pid=pid_frame(response.stdout)
+        if observed!=nonce:raise ValueError('android_pid_probe_mismatch')
+        return pid
+    pid=response.stdout.decode().strip()
+    if not re.fullmatch('[1-9][0-9]*',pid):raise ValueError('unverified_android_pid_read')
+    return pid
 
 
 def vault_phase(text, phase):
@@ -222,7 +252,7 @@ class AndroidSimulator:
         installed = self.adb('release-installed-bytes',['exec-out','cat',path],binary=True).stdout
         if hashlib.sha256(installed).hexdigest()!=expected:raise RuntimeError('android_release_installed_hash_mismatch')
         self.adb('release-launch',['shell','am','start','-W','-a','android.intent.action.MAIN','-c','android.intent.category.LAUNCHER','-f','0x10200000','-n','com.enterpriseim.client/.MainActivity'])
-        pid = self.adb('release-pid',['shell','pidof','com.enterpriseim.client']).stdout.decode().strip()
+        pid = app_pid(self.adb,'release-pid',self.configuration['api'])
         if not re.fullmatch(r'\d+',pid):raise RuntimeError('android_release_pid_unverified')
         time.sleep(3)
         (self.out / 'android-release-login.png').write_bytes(self.adb('release-screenshot',['exec-out','screencap','-p'],binary=True).stdout)
