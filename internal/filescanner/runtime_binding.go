@@ -104,6 +104,22 @@ func processOutput(ctx context.Context, path string, args ...string) (string, er
 	}
 	return strings.TrimSpace(b.b.String()), nil
 }
+
+func verifyDarwinSocket(ctx context.Context, pid, path string) error {
+	// Avoid blocking on unrelated filesystem mounts. Select UNIX sockets by
+	// PID and require the exact socket name; no path-based lsof lookup is used.
+	sockets, err := processOutput(ctx, "/usr/sbin/lsof", "-b", "-a", "-p", pid, "-U", "-Fn")
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(sockets, "\n") {
+		if line == "n"+path {
+			return nil
+		}
+	}
+	return ErrRuntimeUnavailable
+}
+
 func processBinding(ctx context.Context, m runtimeManifest) (string, time.Time, error) {
 	pid := strconv.Itoa(m.PID)
 	start, e := processOutput(ctx, "ps", "-p", pid, "-o", "lstart=")
@@ -123,18 +139,8 @@ func processBinding(ctx context.Context, m runtimeManifest) (string, time.Time, 
 		if e != nil || command != m.Binary+" --config-file="+m.Config {
 			return "", time.Time{}, ErrRuntimeUnavailable
 		}
-		sockets, e := processOutput(ctx, "/usr/sbin/lsof", "-a", "-p", pid, "-U", "-Fn")
-		if e != nil {
-			return "", time.Time{}, e
-		}
-		found := false
-		for _, line := range strings.Split(sockets, "\n") {
-			if line == "n"+m.Socket {
-				found = true
-			}
-		}
-		if !found {
-			return "", time.Time{}, ErrRuntimeUnavailable
+		if err := verifyDarwinSocket(ctx, pid, m.Socket); err != nil {
+			return "", time.Time{}, err
 		}
 	case "linux":
 		b, e := os.ReadFile("/proc/" + pid + "/cmdline")
