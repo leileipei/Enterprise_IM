@@ -8,4 +8,10 @@ async function waitPageFlag(page,path,key,timeout=30000){
  },{timeout,intervals:[20,50,100,200]}).toBe(true);
  return value;
 }
-module.exports={waitPageFlag};
+// Read the live document after workspace visibility. Playwright's cached
+// navigation events may lag replaceState. Never export callback parameters.
+async function assertCallbackCleared(page){
+ const cleared=await page.evaluate(()=>window.location.search==="");
+ require("node:assert/strict").equal(cleared,true,"login callback query remains");
+}
+module.exports={waitPageFlag,assertCallbackCleared};

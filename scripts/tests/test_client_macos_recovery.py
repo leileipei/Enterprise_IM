@@ -136,7 +136,7 @@ class MacosRunnerRecoveryTests(unittest.TestCase):
                 patch.object(self.runner, 'Registry', side_effect=self.new_registry), \
                 patch.object(self.runner.tempfile, 'mkdtemp', side_effect=self.new_root), \
                 patch.object(subprocess, 'run', side_effect=self.command), \
-                patch('integration.registry._capture', return_value=(0, '')), \
+                patch('integration.registry._darwin_candidates', return_value=[]), \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(SystemExit) as stopped:
                 self.runner.main()

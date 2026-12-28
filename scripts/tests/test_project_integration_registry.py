@@ -37,6 +37,61 @@ class RegistryTests(unittest.TestCase):
         self.addCleanup(stop)
         return proc
 
+    def test_darwin_failed_inventory_retains_directory(self):
+        self.registry.recover_containers=False
+        directory=self.root/OWNER
+        stat=directory.stat()
+        self.registry.add(self.Ref('directory',OWNER,str(directory),
+                          {'device':stat.st_dev,'inode':stat.st_ino}))
+        for response in ((1,''),(0,''),(0,'123 S invalid')):
+            with patch.object(sys,'platform','darwin'), \
+                    patch('integration.registry._capture',return_value=response):
+                result=self.registry.cleanup(time.monotonic()+5)
+            self.assertFalse(result.removed)
+            self.assertTrue(directory.exists())
+
+    def test_darwin_transient_access_and_persistent_denial(self):
+        import ctypes
+        import errno
+        from integration import registry
+        def denied(*args):
+            ctypes.set_errno(errno.EPERM)
+            return 0
+        def exited(*args):
+            ctypes.set_errno(errno.ESRCH)
+            return 0
+        with patch.object(registry,'_pidinfo') as query:
+            query.return_value.side_effect=denied
+            with self.assertRaisesRegex(ValueError,'unproven_process_workdir'):
+                registry._darwin_cwd(123)
+            first=iter([denied,exited])
+            query.return_value.side_effect=lambda *args:next(first)(*args)
+            self.assertIsNone(registry._darwin_cwd(123))
+
+    def test_darwin_inventory_filters_by_effective_uid_before_cwd(self):
+        from integration import registry
+        uid=os.getuid()
+        start='Thu Jan 01 00:00:01 1970'
+        inventory=f'{uid} {os.getpid()} S {start}\n{uid+1} 12 S {start}\n'
+        with patch.object(registry,'_capture',return_value=(0,inventory)), \
+                patch.object(registry,'_cwd',return_value=str(self.root)) as cwd:
+            self.assertEqual(registry._darwin_candidates(self.root,0),[os.getpid()])
+            cwd.assert_called_once_with(os.getpid())
+
+    def test_darwin_cwd_without_global_lsof(self):
+        from integration import registry
+        if sys.platform=='darwin':
+            directory=self.root/OWNER/'含 空格'
+            directory.mkdir(mode=0o700)
+            proc=self.sleep(directory)
+            with patch.object(registry,'_capture',side_effect=AssertionError('external lookup')):
+                self.assertEqual(registry._cwd(proc.pid),str(directory))
+            proc.terminate()
+            proc.wait()
+            self.assertIsNone(registry._cwd(proc.pid))
+        else:
+            self.assertEqual(Path(registry._cwd(os.getpid())),Path.cwd())
+
     def test_cancel_between_create_and_register(self):
         # Reserved child directory and actual process identity allow recovery of the gap.
         self.registry.reserve(CHILD)
@@ -98,6 +153,37 @@ class RegistryTests(unittest.TestCase):
         proc=self.sleep(foreign)
         self.assertTrue(self.registry.cleanup(time.monotonic()+3).removed)
         self.assertIsNone(proc.poll(),'foreign source symlink target was stopped')
+
+    def test_reaped_pid_requires_exact_exit_and_later_external_process(self):
+        from integration import registry
+        self.registry.recover_containers=False
+        proc=self.sleep(self.root/OWNER)
+        pid=str(proc.pid)
+        old=self.fingerprint(proc.pid)
+        detail={'gate':'browser','test':'fixture'}
+        self.registry.write('registered',OWNER,pid,'process',old,detail)
+        proc.terminate()
+        proc.wait()
+        exit_detail=dict(detail,actual_exit='signal:terminated',expected_exit='signal:terminated')
+        future=time.strftime('%a %b %d %H:%M:%S %Y',time.gmtime(time.time()+60))
+        new=dict(old,start_time=future,workdir='/')
+        def verify(actual,removed):
+            with patch.object(registry,'process_fingerprint',return_value=actual), \
+                    patch.object(registry.os,'kill') as kill:
+                result=self.registry.cleanup(time.monotonic()+1)
+            kill.assert_not_called()
+            self.assertEqual(result.removed,removed,result.failures)
+        verify(new,False)
+        self.registry.write('exited',OWNER,pid,'process',dict(old,pgid=-1),exit_detail)
+        verify(new,False)
+        self.registry.write('exited',OWNER,pid,'process',old,dict(exit_detail,test='other'))
+        verify(new,False)
+        self.registry.write('exited',OWNER,pid,'process',old,exit_detail)
+        verify(dict(new,start_time=old['start_time']),False)
+        verify(dict(new,workdir=old['workdir']),False)
+        verify(new,True)
+        self.registry.write('registered',OWNER,pid,'process',old,detail)
+        verify(new,False)
 
     def test_pid_reuse_and_foreign_owner(self):
         self.registry.reserve(CHILD)
