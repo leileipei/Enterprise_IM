@@ -121,6 +121,7 @@ class Registry:
             raise ValueError('invalid_registry_identity')
         self.path=Path(path);self.owner=owner;self.commit=commit
         self.recover_containers=recover_containers
+        self._children={}
         if self.path.is_symlink() or self.path.parent.is_symlink():raise ValueError('registry_link')
         self.path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
         if self.path.parent.stat().st_mode & 0o077:raise ValueError('registry_root_not_private')
@@ -166,10 +167,13 @@ class Registry:
         private.mkdir(mode=0o700)
         self.write('reserve',child_owner,kind='directory',fingerprint={'private_root':str(private)})
 
-    def add(self,ref: ResourceRef):
+    def add(self,ref: ResourceRef,*,child=None):
         reserved={r['owner'] for r in self.records() if r['event']=='reserve'}
         if ref.owner not in reserved:raise ValueError('owner_not_reserved')
         if ref.kind not in {'process','container','directory'}:raise ValueError('unknown_resource_kind')
+        if child is not None and (ref.kind!='process' or not isinstance(child,subprocess.Popen)
+                                  or str(child.pid)!=ref.identity or child.pid!=ref.fingerprint.get('pid')):
+            raise ValueError('child_binding_mismatch')
         if ref.kind=='process':
             f=ref.fingerprint
             if f.get('uid')!=os.getuid():raise ValueError('foreign_process_uid')
@@ -180,6 +184,11 @@ class Registry:
             if target.is_symlink() or not target.is_relative_to(self.root) or target==self.root:
                 raise ValueError('foreign_directory')
         self.write('registered',ref.owner,ref.identity,ref.kind,ref.fingerprint,{'state':ref.state})
+
+        # Keep the parent-owned handle in memory only. Reopened ledgers must
+        # still establish identity through the normal recovery path.
+        if child is not None:
+            self._children[child.pid]=(ref.owner,dict(ref.fingerprint),child)
 
     def lifecycle(self,identity,event,detail):
         if event not in {'ready','exited'}:raise ValueError('unknown_process_event')
@@ -359,17 +368,35 @@ class Registry:
 
     def _stop_process(self,row,deadline,exited):
         pid=int(row['identity']);expected=row['fingerprint'];actual=process_fingerprint(pid)
-        if actual is None:return
+        binding=self._children.get(pid)
+        if binding and binding[:2]!=(row['owner'],expected):
+            raise ValueError('child_binding_mismatch')
+        child=binding[2] if binding else None
+        if actual is None:
+            if child is not None and child.poll() is None:
+                raise ValueError('live_child_identity_unproven')
+            return
         if actual!=expected or actual['uid']!=os.getuid():
             if self._proven_pid_reuse(row,exited,actual):return
             raise ValueError('process_identity_mismatch')
         if not any(Path(actual[k]).resolve().is_relative_to(self.root) for k in ('workdir','executable_path')):
             raise ValueError('process_outside_owned_root')
+        if child is not None and child.poll() is not None:
+            raise ValueError('process_identity_changed_before_signal')
         # Signal only the verified process; command supervisor owns group cancellation.
         try:os.kill(pid,signal.SIGTERM)
         except ProcessLookupError:
-            if process_fingerprint(pid) is None:return
+            if child is not None:
+                if child.poll() is not None:return
+            elif process_fingerprint(pid) is None:return
             raise ValueError('process_identity_changed_before_signal')
+        if child is not None:
+            # During exit macOS may discard the executable or cwd before ps
+            # reports a zombie. Wait for this exact child, never signal again.
+            try:child.wait(timeout=max(0,deadline-time.monotonic()))
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError('process_still_running') from exc
+            return
         while time.monotonic()<deadline:
             current=process_fingerprint(pid)
             if current is None:return

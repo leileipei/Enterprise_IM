@@ -37,6 +37,74 @@ class RegistryTests(unittest.TestCase):
         self.addCleanup(stop)
         return proc
 
+    def test_child_exit_does_not_depend_on_paths_after_termination(self):
+        from integration import registry
+        import signal
+        self.registry.recover_containers=False
+        for reason in ('unknown_process_executable','unproven_process_workdir'):
+            with self.subTest(reason=reason):
+                proc=self.sleep(self.root/OWNER)
+                ref=self.Ref('process',OWNER,str(proc.pid),self.fingerprint(proc.pid))
+                self.registry.add(ref,child=proc)
+                signals=[]
+                kill=os.kill
+                def terminate(pid,sig):
+                    signals.append((pid,sig))
+                    kill(pid,sig)
+                def fingerprint(pid):
+                    if signals and pid==proc.pid:raise ValueError(reason)
+                    return self.fingerprint(pid)
+                with patch.object(registry,'process_fingerprint',fingerprint), \
+                        patch.object(os,'kill',terminate):
+                    result=self.registry.cleanup(time.monotonic()+5)
+                self.assertTrue(result.removed,result.failures)
+                self.assertEqual(signals,[(proc.pid,signal.SIGTERM)])
+                self.assertEqual(proc.returncode,-signal.SIGTERM)
+
+    def test_child_binding_and_signal_require_matching_identity(self):
+        proc=self.sleep(self.root/OWNER)
+        other=self.sleep(self.root/OWNER)
+        expected=self.fingerprint(proc.pid)
+        ref=self.Ref('process',OWNER,str(proc.pid),expected)
+        with self.assertRaisesRegex(ValueError,'child_binding_mismatch'):
+            self.registry.add(ref,child=other)
+        self.registry.add(ref,child=proc)
+        row=self.registry.records()[-1]
+        with patch('integration.registry.os.kill') as kill:
+            with patch('integration.registry.process_fingerprint',return_value=None), \
+                    self.assertRaisesRegex(ValueError,'live_child_identity_unproven'):
+                self.registry._stop_process(row,time.monotonic()+1,None)
+            with patch('integration.registry.process_fingerprint',return_value=dict(expected,pgid=-1)), \
+                    self.assertRaisesRegex(ValueError,'process_identity_mismatch'):
+                self.registry._stop_process(row,time.monotonic()+1,None)
+            kill.assert_not_called()
+        self.assertIsNone(proc.poll())
+
+    def test_live_child_timeout_retains_owned_directory(self):
+        self.registry.recover_containers=False
+        folder=self.root/OWNER
+        proc=self.sleep(folder)
+        self.registry.add(self.Ref('process',OWNER,str(proc.pid),self.fingerprint(proc.pid)),child=proc)
+        st=folder.stat()
+        self.registry.add(self.Ref('directory',OWNER,str(folder),{'device':st.st_dev,'inode':st.st_ino}))
+        with patch('integration.registry.os.kill') as kill:
+            result=self.registry.cleanup(time.monotonic()+0.15)
+        self.assertFalse(result.removed)
+        self.assertIn('process:'+str(proc.pid)+':process_still_running',result.failures)
+        self.assertTrue(folder.exists())
+        self.assertIsNone(proc.poll())
+        kill.assert_called_once()
+
+    def test_recovery_without_handle_rejects_missing_identity_after_signal(self):
+        proc=self.sleep(self.root/OWNER)
+        expected=self.fingerprint(proc.pid)
+        self.registry.add(self.Ref('process',OWNER,str(proc.pid),expected))
+        row=self.registry.records()[-1]
+        with patch('integration.registry.process_fingerprint',
+                   side_effect=[expected,ValueError('unproven_process_workdir')]), \
+                self.assertRaisesRegex(ValueError,'unproven_process_workdir'):
+            self.registry._stop_process(row,time.monotonic()+1,None)
+
     def test_darwin_failed_inventory_retains_directory(self):
         self.registry.recover_containers=False
         directory=self.root/OWNER
