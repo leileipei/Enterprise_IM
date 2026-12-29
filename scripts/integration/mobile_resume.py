@@ -1,4 +1,5 @@
 """Real mobile OS pause/resume around controlled device-bound API contracts."""
+from .android_simulator import app_pid
 import hashlib
 import json
 from pathlib import Path
@@ -88,7 +89,7 @@ def run_android(sim, flutter, step, client):
     def checked_launch(raw):
         if 'Status: ok' not in raw or PACKAGE + '/.MainActivity' not in raw or 'Error:' in raw:raise ValueError('resume_android_launch_unverified')
     checked_launch(sim.adb('resume-start',['shell',shlex.join(launch)]).stdout.decode())
-    pid = int(sim.adb('resume-pid',['shell','pidof',PACKAGE]).stdout.decode().strip())
+    pid = int(app_pid(sim.adb,'resume-pid',sim.configuration['api']))
     end = time.monotonic()+45
     while True:
         logs = sim.adb('resume-vm',['logcat','-d','-v','brief','-s','flutter']).stdout.decode(errors='replace')
@@ -108,7 +109,7 @@ def run_android(sim, flutter, step, client):
         return p
     def read():return read_json(adb(None,['shell','run-as',PACKAGE,'cat','code_cache/im-resume-' + probe + '.json'],False).stdout)
     def identity(value):
-        if adb('pid-' + str(len(result['phases'])),['shell','pidof',PACKAGE]).stdout.decode().strip()!=str(value):raise ValueError('resume_android_pid_changed')
+        if app_pid(adb,'pid-' + str(len(result['phases'])),sim.configuration['api'])!=str(value):raise ValueError('resume_android_pid_changed')
     try:
         runner(result,sim.out,probe,read,identity,lambda phase:adb(phase,['shell','input','keyevent','KEYCODE_HOME']),lambda phase:checked_launch(adb(phase,['shell',shlex.join(launch)]).stdout.decode()),lambda:step('resume-driver',[*flutter,'drive','--driver=test_driver/integration_test.dart','--target=' + TARGET,'--use-existing-app=http://127.0.0.1:' + forward + path,'-d',sim.serial,'--no-pub','--no-dds','--keep-app-running','-v'],600))
     finally:

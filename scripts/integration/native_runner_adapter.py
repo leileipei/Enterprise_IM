@@ -119,7 +119,7 @@ def _derive_inputs(repo, out):
     if platform=='android' and isinstance(sim,dict) and sim.get('release_launch_passed') is True:
         require(sim.get('release_installed_sha256')==artifact_ref['sha256'] and type(sim.get('release_pid')) is int and sim['release_pid']>0 and sim.get('new_release_crash_interval_clean') is True,'release_launch_unverified')
         configuration=sim.get('configuration',{});require(configuration.get('abi')=='arm64-v8a' and configuration.get('api') in (24,36),'release_device_unverified')
-        from .android_simulator import validate_device
+        from .android_simulator import validate_device, pid_command, pid_frame
         require(sim.get('name')=='IM-Mobile-Android-'+result.get('owner',''),'release_device_unverified')
         validate_device(sim.get('properties',{}),sim['name'],configuration)
         # Existing simulator runner records every actual command and retained log.
@@ -128,6 +128,12 @@ def _derive_inputs(repo, out):
         require(re.fullmatch(r'package:/data/app/[^\s]+/base\.apk',installed) is not None,'release_installed_path_unverified')
         installed=installed.removeprefix('package:')
         expected_arguments={'release-install':['install','-r',str(artifact['path'])], 'release-path':['shell','pm','path','com.enterpriseim.client'], 'release-installed-bytes':['exec-out','cat',installed], 'release-launch':['shell','am','start','-W','-a','android.intent.action.MAIN','-c','android.intent.category.LAUNCHER','-f','0x10200000','-n','com.enterpriseim.client/.MainActivity'], 'release-pid':['shell','pidof','com.enterpriseim.client'], 'release-stopped':['shell','pidof','com.enterpriseim.client'], 'release-stop':['shell','am','force-stop','com.enterpriseim.client'], 'release-screenshot':['exec-out','screencap','-p'], 'release-crash-before':['logcat','-b','crash','-d'], 'release-crash-after':['logcat','-b','crash','-d']}
+        pid_bytes=file('android-release-pid.log').read_bytes()
+        framed=configuration['api']==24 and pid_bytes.startswith(b'IM_BEGIN_')
+        if framed:
+            nonce,pid=pid_frame(pid_bytes)
+            expected_arguments['release-pid']=pid_command(nonce)
+        else:pid=pid_bytes.decode().strip()
         console=sim.get('console_port');port=sim.get('adb_server_port');serial=sim.get('serial')
         require(type(console) is int and 5554<=console<=5682 and console%2==0 and type(port) is int and 1024<=port<=65535 and port not in (5037,console,console+1) and serial in ('emulator-'+str(console),'127.0.0.1:'+str(console+1)),'release_device_unverified')
         adb=tool('/platform-tools/adb');labels=list(expected_arguments)
@@ -140,9 +146,12 @@ def _derive_inputs(repo, out):
             if label not in ('release-installed-bytes','release-screenshot'):
                 log=file('android-'+label+'.log')
                 require(digest(log)==rows[0].get('combined_sha256'),'release_log_hash_mismatch')
+            if framed and label=='release-pid':
+                require(rows[0]['stdout_sha256']==rows[0]['combined_sha256'] and
+                        rows[0]['stderr_sha256']==hashlib.sha256(b'').hexdigest(),'release_log_hash_mismatch')
             if label=='release-installed-bytes':require(rows[0].get('stdout_sha256')==artifact_ref['sha256'],'release_installed_hash_mismatch')
             observations.append({'label':label,'actual_exit':rows[0]['actual_exit'],'stdout_sha256':rows[0].get('stdout_sha256')})
-        require((out/'android-release-pid.log').read_text().strip()==str(sim['release_pid']),'release_pid_mismatch')
+        require(pid==str(sim['release_pid']),'release_pid_mismatch')
         require('Success' in (out/'android-release-install.log').read_text() and 'Status: ok' in (out/'android-release-launch.log').read_text(),'release_launch_unverified')
         before=(out/'android-release-crash-before.log').read_bytes();after=(out/'android-release-crash-after.log').read_bytes()
         require(after.startswith(before) and b'FATAL EXCEPTION' not in after[len(before):] and b'Fatal signal' not in after[len(before):] and (out/'android-release-stopped.log').read_bytes()==b'','release_launch_unverified')

@@ -8,6 +8,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 class AndroidSimulatorContractTests(unittest.TestCase):
+    def test_api24_pid_requires_both_statuses_and_a_complete_single_pid(self):
+        import subprocess
+        from unittest.mock import patch
+        from integration.android_simulator import app_pid
+        nonce='a'*32
+        frame=f'IM_BEGIN_{nonce}\n2468\n\nIM_END_{nonce}:0\n'.encode()
+        def read(stdout, host=0, stderr=b'', api=24):
+            def adb(label,args):
+                self.assertEqual(label,'probe')
+                if api==24:
+                    self.assertEqual(args[:3],['exec-out','sh','-c'])
+                    self.assertIn('pidof com.enterpriseim.client',args[3])
+                    self.assertIn(nonce,args[3])
+                else:self.assertEqual(args,['shell','pidof','com.enterpriseim.client'])
+                return subprocess.CompletedProcess(args,host,stdout,stderr)
+            with patch('integration.android_simulator.secrets.token_hex',return_value=nonce):
+                return app_pid(adb,'probe',api)
+        self.assertEqual(read(frame),'2468')
+        self.assertEqual(read(b'2468\n',api=36),'2468')
+        for invalid in [frame[:-1],frame+frame,frame.replace(b'2468',b'0'),
+                        frame.replace(b'2468',b'2468 1357'),frame.replace(b':0',b':255'),
+                        frame.replace(nonce.encode(),b'b'*32),b'2468\n']:
+            with self.assertRaises(ValueError):read(invalid)
+        with self.assertRaises(ValueError):read(frame,host=255)
+        with self.assertRaises(ValueError):read(frame,stderr=b'error')
+
     def fixture(self, root, api=36):
         package = 'system-images;android-36;default;arm64-v8a' if api == 36 else 'system-images;android-24;google_apis;arm64-v8a'
         image = root.joinpath(*package.split(';')); image.mkdir(parents=True)
