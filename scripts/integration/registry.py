@@ -89,6 +89,23 @@ def _cwd(pid):
     return next((line[1:] for line in out.splitlines() if line.startswith('n')),None)
 
 
+def _darwin_java_path(pid):
+    # ps can report only "java". The supervisor's PATH may point to Apple's
+    # launcher instead of the VM selected in the child's isolated environment.
+    query = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True).proc_pidpath
+    query.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    query.restype = ctypes.c_int
+    buf = ctypes.create_string_buffer(4096)
+    if query(pid, buf, len(buf)) <= 0:
+        if ctypes.get_errno() == errno.ESRCH:
+            return None
+        raise ValueError('unknown_process_executable')
+    binary = Path(os.fsdecode(buf.value))
+    if not binary.is_absolute() or binary.name != 'java':
+        raise ValueError('unknown_process_executable')
+    return binary
+
+
 def process_fingerprint(pid):
     rc,out=_capture(['/bin/ps','-p',str(pid),'-o','uid=,lstart=,comm='])
     if rc or not out.strip():return None
@@ -97,7 +114,11 @@ def process_fingerprint(pid):
     parts=out.strip().split(None,6)
     if len(parts)!=7:raise ValueError('invalid_process_identity')
     executable=Path(parts[6])
-    if not executable.is_absolute():
+    if sys.platform == 'darwin' and executable.name == 'java':
+        executable = _darwin_java_path(pid)
+        if executable is None:
+            return None
+    elif not executable.is_absolute():
         found=shutil.which(str(executable))
         if not found:raise ValueError('unknown_process_executable')
         executable=Path(found)

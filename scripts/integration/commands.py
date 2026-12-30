@@ -1,4 +1,5 @@
 """Supervise commands with a deadline and preserve their actual exit status."""
+import hashlib
 import os
 from pathlib import Path
 import signal
@@ -11,6 +12,33 @@ from .registry import Registry, process_fingerprint
 from .tools import python_cli
 
 
+def signer_identity(proc, cwd, tool_dir, java, java_sha256, deadline):
+    """Wait for the exec in the pinned SDK launcher, never register its shell."""
+    limit = min(deadline, time.monotonic() + 2)
+    start = None
+    while time.monotonic() < limit and proc.poll() is None:
+        fp = process_fingerprint(proc.pid)
+        if fp is None:
+            raise ValueError('signer_identity_absent')
+        if start is None:
+            start = fp['start_time']
+        if (fp['pid'] != proc.pid or fp['pgid'] != proc.pid or fp['uid'] != os.getuid()
+                or not start or fp['start_time'] != start):
+            raise ValueError('signer_process_changed')
+        workdir = Path(fp['workdir'])
+        exe = Path(fp['executable_path'])
+        # apksigner temporarily changes into build-tools to locate its JAR.
+        # This transient sample never authorizes registration or a signal.
+        if exe == Path('/bin/bash') and workdir in (cwd, tool_dir):
+            time.sleep(.005)
+            continue
+        if (exe != java or fp['executable_sha256'] != java_sha256
+                or workdir != cwd or proc.poll() is not None or time.monotonic() >= limit):
+            raise ValueError('signer_identity_mismatch')
+        return fp
+    raise ValueError('signer_identity_unproven')
+
+
 def run_command(name: str,kind: str,source_commit: str,argv: List[str],cwd: Path,
                 env: Dict[str,str],log: Path,deadline: float,registry: Registry) -> GateEvent:
     if source_commit!=registry.commit:raise ValueError('command_source_mismatch')
@@ -18,6 +46,14 @@ def run_command(name: str,kind: str,source_commit: str,argv: List[str],cwd: Path
         return GateEvent(name,kind,source_commit,124,log,failures=['command_deadline'])
     if argv and Path(argv[0]).resolve()==Path(sys.executable).resolve():
         argv=[str(python_cli()),*argv[1:]]
+    signer = kind == 'mobile-android' and name == 'signature'
+    if signer:
+        tool = Path(env['ANDROID_SDK_ROOT']) / 'build-tools/36.0.0/apksigner'
+        apk = Path(cwd) / 'build/app/outputs/flutter-apk/app-release.apk'
+        if argv != [str(tool), 'verify', '--verbose', '--print-certs', str(apk)]:
+            raise ValueError('unexpected_signer_command')
+        java = (Path(env['JAVA_HOME']) / 'bin/java').resolve(strict=True)
+        java_hash = hashlib.sha256(java.read_bytes()).hexdigest()
     log=Path(log);log.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
     proc=None;fingerprint=None;registered=False;failure=[]
     fd=os.open(log,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
@@ -27,7 +63,20 @@ def run_command(name: str,kind: str,source_commit: str,argv: List[str],cwd: Path
         try:
             proc=subprocess.Popen(argv,cwd=cwd,env=env,stdout=stream,
                                   stderr=diagnostic,start_new_session=True)
-            fingerprint=process_fingerprint(proc.pid)
+            if signer:
+                try:
+                    fingerprint = signer_identity(proc, Path(cwd).resolve(), tool.parent.resolve(),
+                                                  java, java_hash, deadline)
+                except ValueError:
+                    # Give our own unregistered child time to exit naturally.
+                    # An unproven process must never authorize a group signal.
+                    try:
+                        proc.wait(timeout=max(0, deadline-time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        pass
+                    raise
+            else:
+                fingerprint=process_fingerprint(proc.pid)
             if fingerprint:
                 registry.add(ResourceRef('process',registry.owner,str(proc.pid),fingerprint));registered=True
             while proc.poll() is None:
