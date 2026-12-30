@@ -197,6 +197,19 @@ def _case(repo, ref, source, backend_source, sdk, sdk_archive, lock, platform, a
         if case == 'recovery' and platform in ('macos', 'windows'):
             require(type(proof.get('restart_count')) is int and proof['restart_count'] >= 2, 'two_native_restarts_required')
         _commands(repo, proof)
+        if 'scenario' in proof:
+            from .native_scenarios import MATRICES, case_names
+            name = proof['scenario']
+            require(isinstance(name, str) and case in case_names(name, platform)
+                    and environment == 'simulator' and envelope['build_mode'] == 'debug'
+                    and proof.get('check_names') == list(MATRICES[name])
+                    and proof['tests']['passed'] == len(MATRICES[name])
+                    and proof.get('count_basis') == 'runner_checks', 'scenario_scope_mismatch')
+            raw = proof.get('raw_evidence_sha256')
+            require(isinstance(raw,dict) and 0 < len(raw) <= 200, 'scenario_raw_manifest_required')
+            for name, value in raw.items():
+                _reference(repo, {'path':name,'sha256':value})
+            details['verified_raw_files'] = len(raw)
     return _with_details(check, details)
 
 
