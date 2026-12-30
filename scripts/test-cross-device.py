@@ -63,7 +63,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     for name in ('flutter-sdk','pub-cache','android-sdk','java-home','gradle-cache','go','developer-dir','output'):
         parser.add_argument('--'+name,type=Path,required=True)
-    parser.add_argument('--scenario',choices=['mobile-notifications-api24','mobile-notifications-android','mobile-notifications','relogin-restart','relogin','fresh-login','logout-navigation','logout-race','permission-change','receipt-retry','ack-restart','messaging','group-files-devices','group-revoke-ios','retention-restart','retention-restart-android'],default='messaging')
+    parser.add_argument('--scenario',choices=['mobile-notifications-api24','mobile-notifications-android','mobile-notifications','relogin-restart','relogin','fresh-login','logout-navigation','logout-race','permission-change','receipt-retry','ack-restart','messaging','group-files-devices','group-revoke-ios','combined','retention-restart','retention-restart-android'],default='messaging')
     args=parser.parse_args()
     repo=Path(__file__).resolve().parents[1]
     sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=repo,text=True).strip()
@@ -115,7 +115,7 @@ def main():
         mobile.copy_client(repo,client,{p:h for p,h in sources.items() if p.startswith('clients/enterprise_im/')})
         build=private/'android-build';build.mkdir(mode=0o700);env=android_build.android_environment(build,aa)
         flutter=[str(args.flutter_sdk/'bin/cache/dart-sdk/bin/dart'),str(args.flutter_sdk/'bin/cache/flutter_tools.snapshot')]
-        target='integration_test/cross_group_files_test.dart' if args.scenario in ('group-files-devices','group-revoke-ios','retention-restart','retention-restart-android') else 'integration_test/cross_device_test.dart'
+        target='integration_test/cross_group_files_test.dart' if args.scenario in ('group-files-devices','group-revoke-ios','combined','retention-restart','retention-restart-android') else 'integration_test/cross_device_test.dart'
         step('pub-android',flutter+['pub','get','--offline','--enforce-lockfile'],env,120)
         step('shared',flutter+['test','--no-pub'],env)
         step('analysis',flutter+['analyze','--fatal-infos','--no-pub'],env)
@@ -135,7 +135,7 @@ def main():
         if digest(client/'pubspec.lock')!=sources['clients/enterprise_im/pubspec.lock']:raise ValueError('cross_lock_changed')
         result['binaries']={'android':{'file':apk.name,'sha256':digest(apk)},**({'ios':{'file':archive.name,'sha256':digest(archive)}} if not android_only else {}),'credentials_created_after_build':True};save()
         backend_type=AndroidNotificationsBackend if args.scenario in ('mobile-notifications-android','mobile-notifications-api24') else MobileNotificationsBackend if args.scenario=='mobile-notifications' else ReloginRestartBackend if args.scenario=='relogin-restart' else ReloginBackend if args.scenario=='relogin' else FreshLoginBackend if args.scenario=='fresh-login' else LogoutNavigationBackend if args.scenario=='logout-navigation' else LogoutRaceBackend if args.scenario=='logout-race' else PermissionChangeBackend if args.scenario=='permission-change' else ReceiptRetryBackend if args.scenario=='receipt-retry' else AckRestartBackend if args.scenario=='ack-restart' else CrossBackend
-        if args.scenario in ('group-files-devices','group-revoke-ios','retention-restart','retention-restart-android'):
+        if args.scenario in ('group-files-devices','group-revoke-ios','combined','retention-restart','retention-restart-android'):
             from integration.cross_group_backend import GroupFilesBackend
             backend_type=GroupFilesBackend
         backend=backend_type(repo,args,private,out,reg,'cross',result['backend'],save);config=backend.start();port=urlparse(config['origin']).port
@@ -180,8 +180,8 @@ def main():
         elif args.scenario=='ack-restart':
             from integration.cross_ack_scenario import run as run_ack_scenario
             run_ack_scenario(actors,backend,out,result,save)
-        elif args.scenario in ('group-files-devices','group-revoke-ios','retention-restart','retention-restart-android'):
-            if args.scenario.startswith('retention-restart'):
+        elif args.scenario in ('group-files-devices','group-revoke-ios','combined','retention-restart','retention-restart-android'):
+            if args.scenario=='combined' or args.scenario.startswith('retention-restart'):
                 from integration.cross_retention_scenario import run as run_group_scenario
             else:
                 from integration.cross_group_scenario import run as run_group_scenario
@@ -240,7 +240,7 @@ def main():
         if not cleanup and cleaned.removed and not private.exists():reg.path.unlink();root.rmdir()
         result['cleanup']={'failures':cleanup,'private_removed':not private.exists(),'root_removed':not root.exists()}
         back=result['backend']
-        result['status']='passed' if result.get('scenario_passed') is True and back.get('actual_exit')==0 and not back.get('command_failures') and back.get('product_children',{}).get('lifecycle_verified') is True and back.get('source_unchanged') is True and back.get('go_unchanged') is True and back.get('thread_joined') is True and result['source_unchanged'] and result['tools_unchanged'] and not cleanup and not root.exists() and (args.scenario not in ('group-files-devices','group-revoke-ios','retention-restart','retention-restart-android') or (back.get('file_tools_unchanged') is True and not back.get('scanner_cleanup_failures'))) else 'failed'
+        result['status']='passed' if result.get('scenario_passed') is True and back.get('actual_exit')==0 and not back.get('command_failures') and back.get('product_children',{}).get('lifecycle_verified') is True and back.get('source_unchanged') is True and back.get('go_unchanged') is True and back.get('thread_joined') is True and result['source_unchanged'] and result['tools_unchanged'] and not cleanup and not root.exists() and (args.scenario not in ('group-files-devices','group-revoke-ios','combined','retention-restart','retention-restart-android') or (back.get('file_tools_unchanged') is True and not back.get('scanner_cleanup_failures'))) else 'failed'
         save()
     print(json.dumps({k:result.get(k) for k in ('status','source_commit','checkpoints','failure_reason','cleanup')},ensure_ascii=False))
     return 0 if result['status']=='passed' else 1

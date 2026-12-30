@@ -4,6 +4,8 @@ from .cross_group import PAYLOAD,download,selection
 from .cross_retention import policy_proof,restart_proof
 
 def run(actors,backend,out,result,save):
+ combined=result['scenario']=='combined'
+ if combined:from . import cross_combined
  schema=backend.config['schema']
  if not re.fullmatch('im_policy_[a-zA-Z0-9_]+',schema):raise ValueError('retention_schema_unverified')
  def sql(query):
@@ -16,7 +18,7 @@ def run(actors,backend,out,result,save):
   end=time.monotonic()+40
   while True:
    row=json.loads(sql(query))
-   expected={'messages':messages,'devices':len(actors),'revoked':0,'downloads':downloads,'message_version':message_version,'file_version':version,'message_days':message_days,'file_days':days,'delivered':delivered,'read':reads,'aged':3,'bodies_present':messages,'cleanup_enabled':False}
+   expected={'messages':messages,'devices':len(actors),'revoked':int(combined and name=='done'),'downloads':downloads,'message_version':message_version,'file_version':version,'message_days':message_days,'file_days':days,'delivered':delivered,'read':reads,'aged':3,'bodies_present':messages,'cleanup_enabled':False}
    if row==expected:break
    if time.monotonic()>end:
     (out/('failed-checkpoint-'+name+'.json')).write_text(json.dumps(row,indent=2));raise ValueError('retention_database_mismatch_'+name)
@@ -34,10 +36,14 @@ def run(actors,backend,out,result,save):
   (out/('download-audit-'+str(completed_downloads)+'.json')).write_text(json.dumps(facts,indent=2)+'\n')
  alice=actors['alice'];recipients=[actor for role,actor in actors.items() if role!='alice'];ios=recipients[0];n=len(recipients)
  created=alice.command('create_group',bob_membership=backend.config['actors']['bob_ios']['membership']);group=str(uuid.UUID(created['details']['group_id']));result['group_id']=group
- selection('alice',alice.command('select_group',group_id=group)['details']);alice.command('send',text='独立群消息一',seq='1')
+ selection('alice',alice.command('select_group',group_id=group)['details'])
+ if combined:cross_combined.begin(actors,backend)
+ else:alice.command('send',text='独立群消息一',seq='1')
  for actor in recipients:selection(actor.role,actor.command('select_group',group_id=group)['details']);actor.command('read',seqs=['1'])
  ios.command('send',text='跨组织群回复二',seq='2');alice.command('received_read',seq='2')
- sent=alice.command('file_send',contents=PAYLOAD.decode());result['file_id']=sent['details']['file_id']
+ if combined:sent=cross_combined.send_disconnected(actors,PAYLOAD,sql,result)
+ else:sent=alice.command('file_send',contents=PAYLOAD.decode())
+ result['file_id']=sent['details']['file_id']
  for actor in recipients:actor.command('received_read',seq='3')
  # Only timestamps in this isolated schema are aged; policy updates below use real admin APIs.
  aged=sql("UPDATE messages SET accepted_at=clock_timestamp()-interval '2 days' WHERE conversation_id='"+group+"' RETURNING seq;")
@@ -88,6 +94,7 @@ def run(actors,backend,out,result,save):
  history=json.loads(sql("SELECT json_build_object('message_history',(SELECT count(*) FROM tenant_retention_policy_history WHERE tenant_id='"+tenant+"'),'file_history',(SELECT count(*) FROM tenant_file_retention_policy_history WHERE tenant_id='"+tenant+"'),'extension_denials',(SELECT count(*) FROM audit_events WHERE tenant_id='"+tenant+"' AND action='retention_policy_update' AND outcome='deny' AND reason='retention_extension_requires_empty_history'));"))
  if history!={'message_history':2,'file_history':5,'extension_denials':1}:raise ValueError('retention_history_audit_mismatch')
  (out/'policy-history-facts.json').write_text(json.dumps(history,indent=2)+'\n');result['policy_history']=history;save()
+ if combined:cross_combined.finish(actors,result,sql,out)
  for actor in actors.values():
   if actor.command('done').get('cleanup') is not True:raise ValueError('retention_actor_cleanup_missing')
  phase('done',4,2*n,5,30,1+3*n,1+3*n,message_version=2,message_days=1)
