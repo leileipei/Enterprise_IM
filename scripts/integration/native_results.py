@@ -249,6 +249,13 @@ def _cross(repo, ref, source, backend_source, sdk, sdk_archive, lock, platforms)
         require(all(_is_hash(c.get('organization_sha256')) for c in clients)
                 and len({c['organization_sha256'] for c in clients}) >= 2, 'cross_organization_identities_required')
         require(set(proof.get('checks', [])) == CROSS_CHECKS, 'cross_checks_incomplete')
+        if proof.get('scenario')=='combined':
+            raw = proof.get('raw_evidence_sha256')
+            require(isinstance(raw,dict) and 0<len(raw)<=200 and proof['tests']['passed']==len(CROSS_CHECKS),
+                    'combined_raw_required')
+            for name,value in raw.items():
+                _reference(repo,dict(path=name,sha256=value))
+            details['verified_raw_files']=len(raw)
         _commands(repo, proof)
     return _with_details(check, details)
 

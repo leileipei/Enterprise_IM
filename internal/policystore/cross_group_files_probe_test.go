@@ -106,14 +106,68 @@ func TestCrossGroupFilesDeviceFixture(t *testing.T) {
 		}
 	}
 	reverse := httputil.NewSingleHostReverseProxy(upstream)
+	combined := os.Getenv("IM_TEST_CROSS_SCENARIO") == "combined"
+	seenACK := make(map[string]bool)
 	reverse.ModifyResponse = func(r *http.Response) error {
 		mu.Lock()
 		defer mu.Unlock()
-		events = append(events, map[string]any{"n": len(events) + 1, "method": r.Request.Method, "path": r.Request.URL.Path, "status": r.StatusCode, "device": r.Request.Header.Get("X-IM-Device-ID"), "device_headers": r.Request.Header.Get("X-IM-Device-ID") != "" && r.Request.Header.Get("X-IM-Device-Token") != ""})
+		event := map[string]any{"n": len(events) + 1, "method": r.Request.Method, "path": r.Request.URL.Path, "status": r.StatusCode, "device": r.Request.Header.Get("X-IM-Device-ID"), "device_headers": r.Request.Header.Get("X-IM-Device-ID") != "" && r.Request.Header.Get("X-IM-Device-Token") != ""}
+		if fields, ok := r.Request.Context().Value(crossReceiptContextKey{}).(map[string]any); ok && combined {
+			for k, v := range fields {
+				event[k] = v
+			}
+		}
+		drop := false
+		if combined && r.Request.Method == "POST" && strings.HasPrefix(r.Request.URL.Path, "/api/v1/groups/") &&
+			strings.HasSuffix(r.Request.URL.Path, "/messages") && r.StatusCode == 200 && len(seenACK) < 2 {
+			first := len(seenACK) == 0
+			ack, lost, err := crossObserveACK(r, r.Request.Header.Get("X-IM-Device-ID"), seenACK)
+			if err != nil {
+				return err
+			}
+			drop = first && lost
+			event["ack"], event["downstream_dropped"] = ack, drop
+		}
+		events = append(events, event)
 		saveEvents()
+		if drop {
+			panic(http.ErrAbortHandler)
+		}
 		return nil
 	}
-	proxy, ca := nativeProbeTLS(t, reverse)
+	var handler http.Handler = reverse
+	if combined {
+		// Only the fixture can hold the first read. Automatically release it so
+		// the real client's retry has to reach the upstream service.
+		control := filepath.Join(filepath.Dir(os.Getenv("IM_TEST_MOBILE_CONFIG")), "receipt-control.json")
+		if err := os.WriteFile(control, []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		began := time.Now()
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			parts := strings.Split(r.URL.Path, "/")
+			if len(parts) != 6 || parts[3] != "conversations" || parts[5] != "read" {
+				reverse.ServeHTTP(w, r)
+				return
+			}
+			crossReceiptGate(reverse, control, parts[4], began, func(event map[string]any) {
+				mu.Lock()
+				defer mu.Unlock()
+				if err := os.WriteFile(control+".release", []byte("{}"), 0600); err != nil {
+					t.Error(err)
+					return
+				}
+				if err := os.Rename(control+".release", control); err != nil {
+					t.Error(err)
+					return
+				}
+				event["n"] = len(events) + 1
+				events = append(events, event)
+				saveEvents()
+			}).ServeHTTP(w, r)
+		})
+	}
+	proxy, ca := nativeProbeTLS(t, handler)
 	actors := map[string]any{}
 	for role, platform := range map[string]string{"alice": "android", "bob_ios": "ios", "bob_android": "android"} {
 		user, membership := personA, targetM
@@ -175,6 +229,13 @@ func TestCrossGroupFilesDeviceFixture(t *testing.T) {
 		t.Fatal("group scenario incomplete")
 	}
 	expectedDownloads, expectedRevoked, expectedDelivered, expectedRead, expectedDevices := 2, 1, 6, 6, 3
+	if combined {
+		expectedDownloads, expectedRevoked, expectedDelivered, expectedRead = 4, 1, 7, 7
+		var transfers int
+		if err := conn.QueryRow(ctx, "SELECT count(*) FROM group_owner_transfer_requests").Scan(&transfers); err != nil || transfers != 1 {
+			t.Fatal("combined transfer missing")
+		}
+	}
 	if os.Getenv("IM_TEST_CROSS_SCENARIO") == "retention-restart" {
 		expectedDownloads, expectedRevoked, expectedDelivered, expectedRead = 4, 0, 7, 7
 	}

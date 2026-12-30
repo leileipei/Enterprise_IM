@@ -1,6 +1,7 @@
 // One real account/device per installed OS process. Runtime credentials are
 // injected into this disposable application's private Documents, never assets.
 import 'dart:convert';
+
 import 'package:enterprise_im/platform/native_storage.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:enterprise_im/core/protocol/client_id.dart';
@@ -8,7 +9,9 @@ import 'package:enterprise_im/features/groups/group_controller.dart';
 import 'package:enterprise_im/features/devices/device_controller.dart';
 import 'package:enterprise_im/features/files/file_download.dart';
 import 'package:enterprise_im/platform/file_picker.dart';
+
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
@@ -27,6 +30,7 @@ import 'package:enterprise_im/features/conversations/conversation_list.dart';
 import 'package:enterprise_im/features/conversations/conversation_view.dart';
 import 'package:enterprise_im/platform/mobile_activity.dart';
 import 'package:enterprise_im/ui/message_page.dart';
+
 import 'owned_backend_fixture.dart';
 import 'files_and_devices_test.dart' show FixtureTrust, NoInteractiveBrowser;
 
@@ -54,9 +58,9 @@ void main() {
         throw StateError('owned bootstrap missing');
       await pause();
     }
-    final config =
-        jsonDecode((await tester.runAsync(input.readAsString))!)
-            as Map<String, dynamic>;
+    final config = jsonDecode(
+      (await tester.runAsync(input.readAsString))!,
+    ) as Map<String, dynamic>;
     expect(config['platform'], Platform.operatingSystem);
     final trust = ownedBackendTrust(config, host: false);
     await HttpOverrides.runWithHttpOverrides(() async {
@@ -250,9 +254,9 @@ void main() {
         await tester.runAsync(() async {
           if (restarting) {
             expect(config.containsKey('refresh'), isFalse);
-            final saved =
-                jsonDecode(await recovery.readAsString())
-                    as Map<String, dynamic>;
+            final saved = jsonDecode(
+              await recovery.readAsString(),
+            ) as Map<String, dynamic>;
             expect(saved['nonce'], nonce);
             final root = await nativeStorageRoot();
             final name = saved['storage'] as String;
@@ -334,9 +338,9 @@ void main() {
             await pause();
             continue;
           }
-          final cmd =
-              jsonDecode((await tester.runAsync(command.readAsString))!)
-                  as Map<String, dynamic>;
+          final cmd = jsonDecode(
+            (await tester.runAsync(command.readAsString))!,
+          ) as Map<String, dynamic>;
           if (cmd['id'] == last) {
             await pause();
             continue;
@@ -611,6 +615,137 @@ void main() {
               }
               groups.close();
               expect(view!.receipts.locallyReadSeqs, isEmpty);
+            case 'combined_send':
+              await mount();
+              await until(() => view!.canSend, 'initial group send');
+              await tester.enterText(
+                find.byKey(const ValueKey('message-editor')),
+                '独立群消息一',
+              );
+              await tester.pump();
+              await tester.tap(find.widgetWithText(FilledButton, '发送'));
+              await until(
+                () =>
+                    !view!.sending &&
+                    view!.pending.length == 1 &&
+                    view!.failure != null,
+                'committed group ACK lost',
+              );
+              expect(view!.failure!.code, 'unavailable');
+              expect(view!.sender.lastACK, isNull);
+              final original = view!.pending.single.clientMsgId;
+              final pending = await tester.runAsync(
+                () => owner!.current!.store.pendingSends(),
+              );
+              expect(pending!.single.clientMsgId, original);
+              await tester.tap(find.text('重试原消息'));
+              await until(
+                () =>
+                    !view!.sending &&
+                    view!.pending.isEmpty &&
+                    view!.sender.lastACK?.seq == Seq.parse('1'),
+                'group retry ACK',
+              );
+              final ack = view!.sender.lastACK!;
+              expect(ack.duplicate, isTrue);
+              final saved = await tester.runAsync(
+                () => owner!.current!.store.sendConfirmation(original),
+              );
+              expect(saved!.ack.messageId, ack.messageId);
+              expect(saved.ack.duplicate, isTrue);
+              details.addAll({
+                'pending_id': original,
+                'message_id': ack.messageId,
+                'duplicate': true,
+                'pending_after': view!.pending.length,
+                'confirmation_saved': true,
+              });
+            case 'combined_offline':
+              final failure = await tester.runAsync(() async {
+                try {
+                  await api!.json(
+                    'GET',
+                    '/api/v1/conversations/$group/sync?after_seq=2&limit=100',
+                    timeout: const Duration(seconds: 5),
+                    bearer: context!.session.accessToken,
+                    actingMembershipId: context!.actingMembershipId,
+                    device: context!.device,
+                  );
+                  return null;
+                } on ApiFailure catch (e) {
+                  return e;
+                }
+              });
+              expect(['unavailable', 'timeout'], contains(failure!.code));
+              expect(failure.status, isNull);
+              details['offline_error'] = failure.code;
+            case 'combined_revoke':
+              await until(
+                () =>
+                    view!.failure?.status == 401 &&
+                    view!.failure?.code == 'invalid_device' &&
+                    view!.context == null &&
+                    !view!.channel.connected,
+                'combined invalid device',
+              );
+              expect(view!.canSend, isFalse);
+              expect(view!.messages, isEmpty);
+              expect(view!.receipts.locallyReadSeqs, isEmpty);
+              expect(
+                await tester.runAsync(
+                  () => owner!.current!.store.committedCursor(group!),
+                ),
+                isNull,
+              );
+              details['revoked_and_cleared'] = true;
+            case 'combined_transfer':
+              final groups = GroupController(membership!);
+              final roster = await tester.runAsync(() => groups.roster(group!));
+              final source = roster!.members.singleWhere(
+                (m) => m.role == 'owner',
+              );
+              final target = roster.members.singleWhere(
+                (m) => m.role == 'member',
+              );
+              await tester.runAsync(
+                () => groups.transfer(
+                  group!,
+                  source.intervalId,
+                  target.intervalId,
+                ),
+              );
+              final access = await tester.runAsync(
+                () => groups.membership(group!),
+              );
+              expect(access!.role, 'member');
+              final denial = await tester.runAsync(() async {
+                try {
+                  await groups.roster(group!);
+                  return null;
+                } on ApiFailure catch (e) {
+                  return e;
+                }
+              });
+              expect(denial!.status, 403);
+              expect(denial.code, 'group_permission_denied');
+              details.addAll({
+                'group_role': access.role,
+                'roster_denied': denial.status,
+              });
+              groups.close();
+            case 'combined_owner':
+              final groups = GroupController(membership!);
+              final access = await tester.runAsync(
+                () => groups.membership(group!),
+              );
+              expect(access!.role, 'owner');
+              final roster = await tester.runAsync(() => groups.roster(group!));
+              expect(roster!.members.length, 2);
+              details.addAll({
+                'group_role': access.role,
+                'roster_count': roster.members.length,
+              });
+              groups.close();
             case 'send':
               await mount();
               await until(() => view!.canSend, 'send admitted');
@@ -763,9 +898,10 @@ void main() {
                   .inMilliseconds;
             case 'cache_present':
               final present = await tester.runAsync(
-                () => Directory(privatePath!)
-                    .list(recursive: true)
-                    .any((p) => p is File && p.path.endsWith('/content')),
+                () =>
+                    Directory(privatePath!)
+                        .list(recursive: true)
+                        .any((p) => p is File && p.path.endsWith('/content')),
               );
               expect(present, isTrue);
               details['private_artifact_present'] = true;
@@ -903,6 +1039,8 @@ void main() {
               );
             case 'done':
               await cleanup();
+              expect(owner!.current, isNull);
+              details['logged_out_and_vault_empty'] = true;
               await snapshot('done');
               return;
             default:

@@ -5,7 +5,7 @@ import re
 import subprocess
 import zipfile
 
-from . import cross_device, cross_group, cross_login, cross_retention
+from . import cross_combined, cross_device, cross_group, cross_login, cross_retention
 from .native_results import (PLATFORMS, _commit, _pairs, _reference, digest,
                              read_json, require)
 from .native_runner_adapter import _snapshot, collect_mobile_exports, validate_export_output
@@ -20,7 +20,7 @@ RETENTION = {'long_cached': (3,2,1,1,30,30,5), 'file_short': (3,2,1,2,30,1,5),
              'file_extension_cannot_revive_expired_body': (4,4,2,5,1,30,7),
              'done': (4,4,2,5,1,30,7)}
 MATRICES = {'messaging': cross_device.MATRIX, 'fresh-login': LOGIN,
-            'group-files-devices': cross_group.MATRIX, 'group-revoke-ios': cross_group.MATRIX, 'retention-restart': RETENTION}
+            'group-files-devices': cross_group.MATRIX, 'group-revoke-ios': cross_group.MATRIX, 'retention-restart': RETENTION, 'combined': RETENTION}
 BOBS = ('bob_ios', 'bob_android')
 
 
@@ -31,7 +31,7 @@ def case_names(name, platform):
     if name == 'group-files-devices':
         return ('groups','files','revocation') if platform == 'android' else ('groups','files')
     return {'messaging': ('text','receipts','simulator'), 'fresh-login': ('oidc',),
-            'retention-restart': ('recovery','retention')}[name]
+            'retention-restart': ('recovery','retention'), 'combined': ('recovery','retention')}[name]
 
 
 def equal(a, b):
@@ -87,7 +87,7 @@ def check_matrix(name, rows):
                     'login_checkpoint_mismatch')
         else:
             n, downloads, mv, fv, md, fd, reads = RETENTION[phase]
-            require(equal(facts,dict(messages=n,devices=3,revoked=0,downloads=downloads,
+            require(equal(facts,dict(messages=n,devices=3,revoked=int(name=='combined' and phase=='done'),downloads=downloads,
                        message_version=mv,file_version=fv,message_days=md,file_days=fd,
                        delivered=reads,read=reads,aged=3,bodies_present=n,cleanup_enabled=False)),
                     'retention_checkpoint_mismatch')
@@ -145,6 +145,8 @@ def check_backend(files, row, snapshot, group):
         expected = dict(groups=1,memberships=2,organizations=2,attachments=1,files_ready=1,
                         scan_completed=1,downloads_completed=4-2*revoked,downloads_acked=4-2*revoked,
                         revoked=revoked,delivered=7-revoked,read=7-revoked)
+        if row['scenario']=='combined':
+            expected.update(downloads_completed=4,downloads_acked=4,delivered=7,read=7)
         size = 4
     else:
         expected = dict(alice_sends=2,bob_sends=1,device_delivered=5,device_read=5)
@@ -231,8 +233,10 @@ def actor_states(files, role, identity, last, restart=False, stopped=False):
 def check_recovery(files, row, role, events):
     actor = row['actors'][role]
     old, new = actor['restart_before'], actor['admission']
-    original = actor_states(files, role, old, 11 if role=='bob_ios' else 10, stopped=True)
-    states = actor_states(files, role, new, 8, restart=True)
+    combined = row['scenario']=='combined'
+    original = actor_states(files, role, old, 11 if combined or role=='bob_ios' else 10, stopped=True)
+    last = (10 if role=='bob_ios' else 9) if combined else 8
+    states = actor_states(files, role, new, last, restart=True)
     stop, initial, restored = original[-1]['details'], states[0]['details'], states[1]['details']
     proof = row['restart_proofs'][role]
     cross_retention.restart_proof(dict(old,storage=stop['storage']),proof)
@@ -253,6 +257,7 @@ def check_recovery(files, row, role, events):
         actual = {e['n'] for e in events if e['device']==device and e['path']==path and e['status']==200}
         require(proof[key] and set(proof[key])<=actual, 'restart_event_missing')
     require(max(proof['renew_events']) < min(proof['sync_events']), 'renew_after_sync')
+    return original, states
 
 
 def check_states(files, row):
@@ -263,7 +268,7 @@ def check_states(files, row):
     require(isinstance(events,list) and events and all(type(e['n']) is int for e in events)
             and len({e['n'] for e in events})==len(events), 'invalid_events')
     ends = {'messaging':(7,5,6), 'fresh-login':(6,5,3), 'group-files-devices':(10,8,8), 'group-revoke-ios':(10,9,7),
-            'retention-restart':(15,)}
+            'retention-restart':(15,), 'combined':(16,)}
     actors = row['actors']
     states = {r:actor_states(files,r,actors[r]['admission'],n)
               for r,n in zip(('alice',*BOBS),ends[name])}
@@ -302,15 +307,16 @@ def check_states(files, row):
     else:
         require(equal(row['policy_history'], dict(message_history=2,file_history=5,extension_denials=1))
                 and row['body_extension_denial']==dict(status=409,code='conflict'), 'retention_extension')
-        for role in BOBS:
-            check_recovery(files, row, role, events)
+        recoveries = {role:check_recovery(files,row,role,events) for role in BOBS}
+        if name=='combined':
+            cross_combined.verify(files,row,events,states,recoveries)
 
 
 def scenario(files, source, snapshot, lock):
     row = files.read('result.json')
     check_header(row,source,snapshot)
     name = row['scenario']
-    group = name in ('group-files-devices','group-revoke-ios','retention-restart')
+    group = name in ('group-files-devices','group-revoke-ios','retention-restart','combined')
     steps = commands(files,row,lock,group)
     check_backend(files,row,snapshot,group)
     bindings = check_actors(files,row)
@@ -341,9 +347,12 @@ def collect(repo, source, mobile, scenarios, output):
         schema='native_acceptance_input_v1',source_commit=source,backend_source_commit=source,
         platforms={},historical_reports=[])
     proofs = {}
+    combined = None
     for folder in scenarios:
         files = Files(original_repo,folder)
         name, steps, bindings = scenario(files,source,snapshot,lock)
+        if name=='combined':
+            combined = cross_combined.proof(files,source,lock,steps,bindings)
         for platform, binding in bindings.items():
             if not case_names(name,platform):
                 continue
@@ -367,5 +376,8 @@ def collect(repo, source, mobile, scenarios, output):
         filename = platform+'-'+case+'.json'
         write_new(output/filename,proof)
         manifest['platforms'][platform]['cases'][case] = derived.ref(filename)
+    if combined:
+        write_new(output/'cross-device.json',combined)
+        manifest['cross_device']=derived.ref('cross-device.json')
     write_new(output/'manifest.json',manifest)
     return manifest
