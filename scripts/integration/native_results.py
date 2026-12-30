@@ -197,6 +197,14 @@ def _case(repo, ref, source, backend_source, sdk, sdk_archive, lock, platform, a
         if case == 'recovery' and platform in ('macos', 'windows'):
             require(type(proof.get('restart_count')) is int and proof['restart_count'] >= 2, 'two_native_restarts_required')
         _commands(repo, proof)
+        if 'installed_probe_files' in proof:
+            raw = proof['installed_probe_files']
+            require(case in ('storage','lifecycle') and environment=='simulator'
+                    and envelope['build_mode']=='debug' and isinstance(raw,list) and 4<=len(raw)<=40,
+                    'probe_scope_invalid')
+            for item in raw:
+                _reference(repo,item)
+            details['verified_raw_files'] = len(raw)
         if 'scenario' in proof:
             from .native_scenarios import MATRICES, case_names
             name = proof['scenario']

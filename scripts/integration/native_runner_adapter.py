@@ -166,6 +166,8 @@ def _derive_inputs(repo, out):
         launch=dict(base,case='launch',commands=launch_commands,normal_launch_observations=observations)
         launch['check_names']=['install','bundle-path','launch','alive-before','alive-after','screenshot','terminate','stopped'];launch['tests']={'passed':8,'failures':0,'errors':0,'skips':0};cases['launch']=launch
     record={'architecture':base['architecture'],'artifact':artifact_ref,'build_mode':artifact['build_mode'],'artifact_target':artifact['target'],'signing':'test_only','cases':{}}
+    from .mobile_case_evidence import derive
+    derive(result,base,record,cases,by_name,file,ref)
     manifest={'schema':'native_acceptance_input_v1','source_commit':source,'backend_source_commit':source,'platforms':{platform:record},'historical_reports':[]}
     return repo,out,manifest,cases
 

@@ -20,12 +20,14 @@ RETENTION = {'long_cached': (3,2,1,1,30,30,5), 'file_short': (3,2,1,2,30,1,5),
              'file_extension_cannot_revive_expired_body': (4,4,2,5,1,30,7),
              'done': (4,4,2,5,1,30,7)}
 MATRICES = {'messaging': cross_device.MATRIX, 'fresh-login': LOGIN,
-            'group-files-devices': cross_group.MATRIX, 'retention-restart': RETENTION}
+            'group-files-devices': cross_group.MATRIX, 'group-revoke-ios': cross_group.MATRIX, 'retention-restart': RETENTION}
 BOBS = ('bob_ios', 'bob_android')
 
 
 def case_names(name, platform):
     require(name in MATRICES and platform in ('ios','android'), 'unknown_scenario_or_platform')
+    if name == 'group-revoke-ios':
+        return ('revocation',) if platform=='ios' else ()
     if name == 'group-files-devices':
         return ('groups','files','revocation') if platform == 'android' else ('groups','files')
     return {'messaging': ('text','receipts','simulator'), 'fresh-login': ('oidc',),
@@ -76,8 +78,8 @@ def check_matrix(name, rows):
     for phase, facts in rows.items():
         if name=='messaging':
             cross_device.checkpoint(phase, facts)
-        elif name=='group-files-devices':
-            cross_group.checkpoint(phase, facts)
+        elif name in ('group-files-devices','group-revoke-ios'):
+            cross_group.checkpoint(phase, facts, revoke_ios=name=='group-revoke-ios')
         elif name=='fresh-login':
             n, a, b, ua, ub = LOGIN[phase]
             roles = {r:dict(delivered=v,read=v) for r,v in [('alice',a),('bob_ios',b),('bob_android',b)]}
@@ -139,7 +141,7 @@ def check_backend(files, row, snapshot, group):
             and '--- FAIL:' not in log, 'backend_test_unverified')
     facts = files.read('backend-facts.json')
     if group:
-        revoked = int(row['scenario']=='group-files-devices')
+        revoked = int(row['scenario']!='retention-restart')
         expected = dict(groups=1,memberships=2,organizations=2,attachments=1,files_ready=1,
                         scan_completed=1,downloads_completed=4-2*revoked,downloads_acked=4-2*revoked,
                         revoked=revoked,delivered=7-revoked,read=7-revoked)
@@ -260,7 +262,7 @@ def check_states(files, row):
     events = json.loads(event_path.read_text(),object_pairs_hook=_pairs)
     require(isinstance(events,list) and events and all(type(e['n']) is int for e in events)
             and len({e['n'] for e in events})==len(events), 'invalid_events')
-    ends = {'messaging':(7,5,6), 'fresh-login':(6,5,3), 'group-files-devices':(10,8,8),
+    ends = {'messaging':(7,5,6), 'fresh-login':(6,5,3), 'group-files-devices':(10,8,8), 'group-revoke-ios':(10,9,7),
             'retention-restart':(15,)}
     actors = row['actors']
     states = {r:actor_states(files,r,actors[r]['admission'],n)
@@ -278,7 +280,7 @@ def check_states(files, row):
         for path,status,count in [('native/oauth/token',200,3),('native/oauth/refresh',200,0),('devices',201,3)]:
             hits = [e for e in events if e['method']=='POST' and e['path']=='/api/v1/'+path]
             require(len(hits)==count and all(e['status']==status for e in hits), 'login_events_mismatch')
-    elif name=='group-files-devices':
+    elif name in ('group-files-devices','group-revoke-ios'):
         for role, sequence in states.items():
             selection = sequence[2 if role=='alice' else 1]['details']
             cross_group.selection(role,selection)
@@ -287,11 +289,14 @@ def check_states(files, row):
             details = states[role][i]['details']
             cross_group.download(details, actors[role]['admission']['device_id'])
             require(details['file_id']==row['file_id'], 'attachment_mismatch')
-        android = states['bob_android']
-        cross_group.terminal(android[6]['details'])
+        victim, survivor = BOBS if name=='group-revoke-ios' else BOBS[::-1]
+        device = actors[victim]['admission']['device_id']
+        require(states[survivor][-3]['details']['revoked_device_id']==device
+                and states[victim][-4]['details']['private_artifact_present'] is True, 'wrong_revoked_actor')
+        cross_group.terminal(states[victim][-3]['details'])
         quiet = row['revoked_device_quiet']
-        count = sum(e['device']==actors['bob_android']['admission']['device_id'] for e in events)
-        require(android[7]['details']['terminal_still_stopped'] is True and quiet['minimum_quiet_wait_seconds']>=6
+        count = sum(e['device']==device for e in events)
+        require(states[victim][-2]['details']['terminal_still_stopped'] is True and quiet['minimum_quiet_wait_seconds']>=6
                 and count==quiet['before']==quiet['after']==row['revoked_device_requests_before_quiet']>0,
                 'revoked_actor_not_quiet')
     else:
@@ -305,7 +310,7 @@ def scenario(files, source, snapshot, lock):
     row = files.read('result.json')
     check_header(row,source,snapshot)
     name = row['scenario']
-    group = name in ('group-files-devices','retention-restart')
+    group = name in ('group-files-devices','group-revoke-ios','retention-restart')
     steps = commands(files,row,lock,group)
     check_backend(files,row,snapshot,group)
     bindings = check_actors(files,row)
@@ -340,6 +345,8 @@ def collect(repo, source, mobile, scenarios, output):
         files = Files(original_repo,folder)
         name, steps, bindings = scenario(files,source,snapshot,lock)
         for platform, binding in bindings.items():
+            if not case_names(name,platform):
+                continue
             record = manifest['platforms'].setdefault(platform,dict(
                 architecture=PLATFORMS[platform],signing='test_only',cases={},**binding))
             for case in case_names(name,platform):

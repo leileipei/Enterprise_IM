@@ -3,6 +3,8 @@ import json,re,time,uuid
 from .cross_group import checkpoint,download,terminal,PAYLOAD,selection
 
 def run(actors,backend,out,result,save):
+ revoke_ios=result['scenario']=='group-revoke-ios'
+ victim,survivor=(actors['bob_ios'],actors['bob_android']) if revoke_ios else (actors['bob_android'],actors['bob_ios'])
  schema=backend.config['schema']
  if not re.fullmatch('im_policy_[a-zA-Z0-9_]+',schema):raise ValueError('group_schema_unverified')
  rows=[]
@@ -16,13 +18,13 @@ def run(actors,backend,out,result,save):
   deadline=time.monotonic()+45
   while True:
    facts=json.loads(backend.docker(['exec','-i',result['backend']['services']['postgres']['id'],'psql','-X','-q','-At','-v','ON_ERROR_STOP=1','-U','postgres','-d','enterprise_im_p5'],input=sql))
-   try:checkpoint(name,facts);break
+   try:checkpoint(name,facts,revoke_ios=revoke_ios);break
    except ValueError:
     if time.monotonic()>deadline:(out/('failed-checkpoint-'+name+'.json')).write_text(json.dumps(facts,indent=2)+'\n');raise
     time.sleep(.2)
   (out/('checkpoint-'+name+'.json')).write_text(json.dumps(facts,indent=2)+'\n');result['checkpoints'].append(name);save()
  def device_events():
-  records=json.loads((out/'backend-api-events.json').read_text());return [e for e in records if e.get('device')==android.state['admission']['device_id']]
+  records=json.loads((out/'backend-api-events.json').read_text());return [e for e in records if e.get('device')==victim.state['admission']['device_id']]
  alice,ios,android=(actors[k] for k in ('alice','bob_ios','bob_android'))
  phase('registered')
  created=alice.command('create_group',bob_membership=backend.config['actors']['bob_ios']['membership']);group=str(uuid.UUID(created['details']['group_id']));result['group_id']=group;phase('created')
@@ -35,17 +37,17 @@ def run(actors,backend,out,result,save):
  for actor,name in [(ios,'ios_downloaded'),(android,'both_downloaded')]:
   observed=actor.command('download',contents=PAYLOAD.decode());download(observed['details'],actor.state['admission']['device_id']);phase(name)
   actor.screenshot('attachment-received')
- present=android.command('cache_present')
+ present=victim.command('cache_present')
  if present['details'].get('private_artifact_present') is not True:raise ValueError('private_file_not_present_before_revoke')
- ios.command('revoke_other',device_id=android.state['admission']['device_id']);phase('device_revoked')
- stopped=android.command('terminal');terminal(stopped['details']);phase('terminal');android.screenshot('device-invalid')
+ survivor.command('revoke_other',device_id=victim.state['admission']['device_id']);phase('device_revoked')
+ stopped=victim.command('terminal');terminal(stopped['details']);phase('terminal');victim.screenshot('device-invalid')
  # Allow already-in-flight terminal responses to settle before the quiet window.
  time.sleep(2);before=device_events();result['revoked_device_requests_before_quiet']=len(before);save()
- alice.command('send',text='撤销后有效设备继续接收四',seq='4');ios.command('received_read',seq='4');phase('survivor');alice.command('summary',seq='4',status='read')
- time.sleep(6);android.command('terminal_stable');after=device_events()
+ alice.command('send',text='撤销后有效设备继续接收四',seq='4');survivor.command('received_read',seq='4');phase('survivor');alice.command('summary',seq='4',status='read')
+ time.sleep(6);victim.command('terminal_stable');after=device_events()
  if len(after)!=len(before):raise ValueError('revoked_device_automatic_requests_continued')
  result['revoked_device_quiet']={'settle_wait_seconds':2,'minimum_quiet_wait_seconds':6,'before':len(before),'after':len(after)};phase('stable')
- alice.screenshot('group-file-sender');ios.screenshot('surviving-device')
+ alice.screenshot('group-file-sender');survivor.screenshot('surviving-device')
  for actor in actors.values():
   done=actor.command('done')
   if done.get('cleanup') is not True:raise ValueError('group_actor_cleanup_missing')

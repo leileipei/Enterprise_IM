@@ -93,7 +93,7 @@ def main():
     registry = Registry(root / 'registry.jsonl', owner, commit, recover_containers=False)
     private = root / owner
     client = private / 'client'
-    result = {'status': 'failed', 'target': args.target, 'source_commit': commit, 'owner': owner, 'root': str(root), 'commands': [], 'platform_acceptance': 'partial', 'scope': 'owned Debug iOS simulator build; optional active-scene and two-process Keychain checks only', 'native_leaf_os_exit_independently_observed': False, 'implementation_sha256': {path: digest(repo / path) for path in ('scripts/build-client-mobile.py', 'scripts/integration/mobile.py', 'scripts/integration/mobile_resume.py', 'scripts/integration/mobile_backend.py', 'scripts/integration/registry.py', 'scripts/integration/commands.py', 'scripts/integration/native_runner_adapter.py', 'scripts/integration/native_runner_artifacts.py', 'scripts/integration/native_results.py', 'scripts/integration/ios_app_launch.py')}}
+    result = {'status': 'failed', 'target': args.target, 'source_commit': commit, 'owner': owner, 'root': str(root), 'commands': [], 'platform_acceptance': 'partial', 'scope': 'owned Debug iOS simulator build; optional active-scene and two-process Keychain checks only', 'native_leaf_os_exit_independently_observed': False, 'implementation_sha256': {path: digest(repo / path) for path in ('scripts/build-client-mobile.py', 'scripts/integration/mobile.py', 'scripts/integration/mobile_resume.py', 'scripts/integration/mobile_case_evidence.py', 'scripts/integration/mobile_backend.py', 'scripts/integration/registry.py', 'scripts/integration/commands.py', 'scripts/integration/native_runner_adapter.py', 'scripts/integration/native_runner_artifacts.py', 'scripts/integration/native_results.py', 'scripts/integration/ios_app_launch.py')}}
     env = None; simulator = None; runtime = args.simulator_runtime
     simulator_name = 'IM-Mobile-' + owner
     simulator_reserved = False
@@ -114,12 +114,18 @@ def main():
         return json.loads(simctl(['list', 'devices', '--json']))
 
     def step(name, arguments, required=True, timeout=600):
+        from integration.mobile_case_evidence import ios_probe_args
+        arguments = ios_probe_args(name,arguments,args.export_acceptance and args.verify_mobile_resume)
         command = [str(args.flutter_sdk / 'bin/cache/dart-sdk/bin/dart'), str(args.flutter_sdk / 'bin/cache/flutter_tools.snapshot'), *arguments]
         event = run_command(name, 'mobile', commit, command, client, env, out / (name + '.log'), time.monotonic() + timeout, registry)
         item = {'name': name, 'argv': command, 'actual_exit': event.exit_code, 'failures': event.failures, 'stdout_sha256': digest(event.log) if event.log.exists() else None, 'stderr_sha256': digest(str(event.log) + '.stderr') if Path(str(event.log) + '.stderr').exists() else None}
         result['commands'].append(item); save()
         if required and (event.exit_code or event.failures):
             raise GateFailure(name + '_failed')
+        if args.export_acceptance and args.verify_mobile_resume:
+            from integration.mobile_case_evidence import capture
+            capture(out,name,result,simctl=simctl)
+
         return item
 
     try:
