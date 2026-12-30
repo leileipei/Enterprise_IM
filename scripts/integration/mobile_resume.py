@@ -88,10 +88,25 @@ def read_json(raw):
 
 ANDROID_LAUNCH = ['shell', shlex.join(['am','start','-W','-a','android.intent.action.MAIN',
                                      '-c','android.intent.category.LAUNCHER','-n',PACKAGE+'/.MainActivity'])]
-TOP_DELIVERY = 'Warning: Activity not started, intent has been delivered to currently running top-most instance.'
+WINDOWS = ['shell','dumpsys','window','windows']
 
 
-def checked_launch(raw, *, allow_timeout=False, confirm=False):
+def check_drawn_window(raw, pid):
+    # Bind every observation to one window. A launcher or splash surface
+    # can be drawn while the application itself has not yet rendered.
+    component = re.escape(PACKAGE+'/'+PACKAGE+'.MainActivity')
+    blocks = re.split(r'(?m)^  Window #\d+ ', raw)[1:]
+    windows = [block for block in blocks if re.match(r'Window\{[0-9a-f]+ u0 '+component+r'\}:',block)]
+    if len(windows) != 1:
+        raise ValueError('resume_android_window_identity')
+    block = windows[0]
+    if (not re.search(r'\bmSession=Session\{[0-9a-f]+ '+str(pid)+r':u0a\d+\}',block)
+            or not re.search(r'Surface: shown=true\s+mDrawState=HAS_DRAWN\s+mLastHidden=false\b',block)
+            or not all(field in block.split() for field in ('mObscured=false','isOnScreen=true','isVisible=true'))):
+        raise ValueError('resume_android_window_not_drawn')
+
+
+def checked_launch(raw, *, allow_timeout=False):
     lines = raw.strip().splitlines()
     status = [line for line in lines if line.startswith('Status:')]
     activities = [line for line in lines if line.startswith('Activity:')]
@@ -99,8 +114,8 @@ def checked_launch(raw, *, allow_timeout=False, confirm=False):
     slow = allow_timeout and status == ['Status: timeout']
     if (activities != ['Activity: '+PACKAGE+'/.MainActivity'] or 'Error:' in raw
             or (not slow and status != ['Status: ok'])
-            or (slow and warnings) or (confirm and warnings != [TOP_DELIVERY])
-            or ((slow or confirm) and lines[-1:] != ['Complete'])):
+            or (slow and warnings)
+            or (slow and lines[-1:] != ['Complete'])):
         raise ValueError('resume_android_launch_unverified')
     return slow
 
@@ -118,7 +133,7 @@ def check_first_marker(raw, pid, probe):
 
 def confirm_slow_start(sim, pid, probe, deadline):
     # ActivityManager can finish waiting before Flutter draws its first frame.
-    # Only a live, matching probe may receive a single top-activity confirmation.
+    # Sending MAIN again can itself change lifecycle and invalidate the test.
     def remaining():
         left = deadline - time.monotonic()
         if left <= 0:
@@ -142,7 +157,7 @@ def confirm_slow_start(sim, pid, probe, deadline):
     api = sim.configuration['api']
     if app_pid(bounded,'resume-before-confirm',api) != str(pid):
         raise ValueError('resume_android_pid_changed')
-    checked_launch(bounded('resume-confirm',ANDROID_LAUNCH).stdout.decode(), confirm=True)
+    check_drawn_window(bounded('resume-confirm',WINDOWS).stdout.decode(), pid)
     if app_pid(bounded,'resume-after-confirm',api) != str(pid):
         raise ValueError('resume_android_pid_changed')
     remaining()

@@ -14,8 +14,10 @@ PROBE = 'a'*32
 ACTIVITY = 'Activity: com.enterpriseim.client/.MainActivity'
 OK = 'Status: ok\n' + ACTIVITY + '\nComplete\n'
 SLOW = 'Status: timeout\nLaunchState: UNKNOWN (-1)\n' + ACTIVITY + '\nWaitTime: 10215\nComplete\n'
-CONFIRM = ('Warning: Activity not started, intent has been delivered to currently running top-most instance.\n'
-           + OK)
+CONFIRM = ('  Window #7 Window{c972594 u0 com.enterpriseim.client/com.enterpriseim.client.MainActivity}:\n'
+           '    mDisplayId=0 taskId=8 mSession=Session{d99dd01 123:u0a10150}\n'
+           '    mObscured=false\n    Surface: shown=true mDrawState=HAS_DRAWN mLastHidden=false\n'
+           '    isOnScreen=true\n    isVisible=true\n')
 MARKER = dict(status='running', probe=PROBE, pid=123, phase='pause-read', lifecycle=[], background_ms=[])
 
 
@@ -35,6 +37,8 @@ class Device:
 
     def adb(self, label, args, **kwargs):
         self.calls.append(label)
+        if label=='resume-confirm' and args!=['shell','dumpsys','window','windows']:
+            raise AssertionError('confirmation must not send a second launch intent')
         text = self.replies.get(label, '')
         if isinstance(text, subprocess.CompletedProcess):
             return text
@@ -89,7 +93,12 @@ class AndroidResumeStartupTests(unittest.TestCase):
     def test_pid_change_repeat_timeout_or_new_activity_blocks_attach(self):
         for label, value in [('resume-before-confirm','124'),('resume-after-confirm','124'),
                              ('resume-confirm',SLOW),('resume-confirm',OK),
-                             ('resume-confirm',CONFIRM.replace('.MainActivity','.Other'))]:
+                             ('resume-confirm',CONFIRM.replace('.MainActivity','.Other')),
+                             ('resume-confirm',CONFIRM.replace('123:', '1234:')),
+                             ('resume-confirm',CONFIRM.replace('isVisible=true','isVisible=false')+
+                              CONFIRM.replace('.MainActivity','.Other')),
+                             ('resume-confirm',CONFIRM.replace('HAS_DRAWN','DRAW_PENDING')),
+                             ('resume-confirm',CONFIRM+CONFIRM)]:
             with self.subTest(label=label,value=value), self.assertRaises(ValueError):
                 self.run_case(**{label:value})
             self.assertNotIn('resume-forward', self.sim.calls)
@@ -98,3 +107,40 @@ class AndroidResumeStartupTests(unittest.TestCase):
         with patch.object(resume.time,'monotonic',side_effect=[0, 1000, 1001]), self.assertRaises(TimeoutError):
             self.run_case()
         self.assertNotIn('resume-confirm', self.sim.calls)
+
+    def test_export_rechecks_startup_observations(self):
+        import hashlib
+        from integration.mobile_case_evidence import android_start_checks
+        with tempfile.TemporaryDirectory() as tmp:
+            def file(name, digest):
+                path = Path(tmp)/name
+                self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),digest)
+                return path
+
+            def replay(**overrides):
+                device = Device(tmp, overrides)
+                rows = []
+                def add(label, args):
+                    data = device.replies[label].encode()
+                    (Path(tmp)/('android-'+label+'.log')).write_bytes(data)
+                    digest = hashlib.sha256(data).hexdigest()
+                    rows.append(dict(label=label, arguments=args, actual_exit=0,
+                                     combined_sha256=digest, stdout_sha256=digest))
+                pid_args = ['shell','pidof',resume.PACKAGE]
+                add('resume-start',resume.ANDROID_LAUNCH)
+                add('resume-pid',pid_args)
+                add('resume-ready-0',resume.marker_command(PROBE))
+                add('resume-before-confirm',pid_args)
+                add('resume-confirm',resume.WINDOWS)
+                add('resume-after-confirm',pid_args)
+                rows.append(dict(label='resume-forward'))
+                raw = []
+                android_start_checks(dict(commands=rows, configuration=device.configuration,
+                                          mobile_resume=MARKER), file, str, raw)
+                return raw
+
+            self.assertEqual(len(replay()),6)
+            for label, bad in [('resume-confirm',OK),('resume-start',OK),('resume-after-confirm','999'),
+                               ('resume-ready-0',json.dumps({**MARKER,'probe':'b'*32}))]:
+                with self.subTest(label=label), self.assertRaises(ValueError):
+                    replay(**{label:bad})

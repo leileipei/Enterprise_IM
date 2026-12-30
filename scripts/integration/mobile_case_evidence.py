@@ -68,6 +68,57 @@ def verify_vault(row, logs):
     return pids
 
 
+def android_start_checks(native, file, ref, raw):
+    from .android_simulator import pid_command, pid_frame
+    from .mobile_resume import (ANDROID_LAUNCH, WINDOWS, checked_launch, marker_command,
+                                check_first_marker, check_drawn_window)
+    run = native['mobile_resume']
+    pid, probe = run['pid'], run['probe']
+    selected = [c for c in native['commands'] if c['label'] in {
+        'resume-start','resume-pid','resume-before-confirm','resume-confirm',
+        'resume-after-confirm','resume-forward'} or c['label'].startswith('resume-ready-')]
+    rows = iter(selected)
+
+    def read(label, arguments=None):
+        row = next(rows, None)
+        require(row and row['label']==label and type(row['actual_exit']) is int
+                and row['actual_exit']==0 and (arguments is None or row['arguments']==arguments)
+                and row['combined_sha256']==row['stdout_sha256'], 'resume_start_command')
+        path = file('android-'+label+'.log',row['combined_sha256'])
+        raw.append(ref(path))
+        return row['arguments'], path.read_bytes()
+
+    def identity(label):
+        args, data = read(label)
+        if native['configuration']['api']==24:
+            nonce, observed = pid_frame(data)
+            require(args==pid_command(nonce), 'resume_pid_frame')
+        else:
+            observed = data.decode().strip()
+            require(args==['shell','pidof',PACKAGE], 'resume_pid_command')
+        require(observed==str(pid), 'resume_start_pid')
+
+    slow = checked_launch(read('resume-start',ANDROID_LAUNCH)[1].decode(),allow_timeout=True)
+    identity('resume-pid')
+    if slow:
+        # Keep the terminal marker, not every missing-file poll, in the case manifest.
+        markers = [c for c in selected if c['label'].startswith('resume-ready-')]
+        require(markers, 'resume_missing_first_marker')
+        args = marker_command(probe)
+        for i in range(len(markers)-1):
+            row = next(rows, None)
+            require(row and row['label']=='resume-ready-'+str(i) and row['arguments']==args
+                    and type(row['actual_exit']) is int and row['actual_exit']==1
+                    and row['combined_sha256']==row['stderr_sha256'], 'resume_marker_poll')
+            path = file('android-'+row['label']+'.log',row['combined_sha256'])
+            require(path.read_bytes().strip().endswith(b': No such file or directory'), 'resume_marker_error')
+        check_first_marker(read('resume-ready-'+str(len(markers)-1),args)[1],pid,probe)
+        identity('resume-before-confirm')
+        check_drawn_window(read('resume-confirm',WINDOWS)[1].decode(),pid)
+        identity('resume-after-confirm')
+    require([c['label'] for c in rows]==['resume-forward'], 'resume_start_order')
+
+
 def resume_checks(native, log, file, ref, raw):
     from .mobile_resume import PHASES, verify_report
     run = native['mobile_resume']
@@ -75,6 +126,8 @@ def resume_checks(native, log, file, ref, raw):
             and type(run['pid']) is int and run['pid']>0 and re.fullmatch('[0-9a-f]{32}',run['probe']),
             'resume_controller_invalid')
     verify_report(run['native_report'],run['pid'],run['probe'],run['phases'],log)
+    if 'serial' in native:
+        android_start_checks(native, file, ref, raw)
     labels = []
     for i, phase in enumerate(PHASES):
         path = file('resume-phase-'+phase+'.json')
