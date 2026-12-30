@@ -86,6 +86,68 @@ def read_json(raw):
     except (ValueError,UnicodeError):return {}
 
 
+ANDROID_LAUNCH = ['shell', shlex.join(['am','start','-W','-a','android.intent.action.MAIN',
+                                     '-c','android.intent.category.LAUNCHER','-n',PACKAGE+'/.MainActivity'])]
+TOP_DELIVERY = 'Warning: Activity not started, intent has been delivered to currently running top-most instance.'
+
+
+def checked_launch(raw, *, allow_timeout=False, confirm=False):
+    lines = raw.strip().splitlines()
+    status = [line for line in lines if line.startswith('Status:')]
+    activities = [line for line in lines if line.startswith('Activity:')]
+    warnings = [line for line in lines if line.startswith('Warning:')]
+    slow = allow_timeout and status == ['Status: timeout']
+    if (activities != ['Activity: '+PACKAGE+'/.MainActivity'] or 'Error:' in raw
+            or (not slow and status != ['Status: ok'])
+            or (slow and warnings) or (confirm and warnings != [TOP_DELIVERY])
+            or ((slow or confirm) and lines[-1:] != ['Complete'])):
+        raise ValueError('resume_android_launch_unverified')
+    return slow
+
+
+def marker_command(probe):
+    return ['shell','run-as',PACKAGE,'cat','code_cache/im-resume-'+probe+'.json']
+
+
+def check_first_marker(raw, pid, probe):
+    data = read_json(raw)
+    expected = dict(status='running', probe=probe, pid=pid, phase=PHASES[0], lifecycle=[], background_ms=[])
+    if type(data.get('pid')) is not int or any(data.get(k)!=v for k,v in expected.items()):
+        raise ValueError('resume_android_first_marker_invalid')
+
+
+def confirm_slow_start(sim, pid, probe, deadline):
+    # ActivityManager can finish waiting before Flutter draws its first frame.
+    # Only a live, matching probe may receive a single top-activity confirmation.
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError('resume_android_first_marker_timeout')
+        return left
+
+    def bounded(label, args, **kwargs):
+        return sim.adb(label, args, timeout=min(8, remaining()), **kwargs)
+
+    index = 0
+    while True:
+        response = bounded('resume-ready-'+str(index), marker_command(probe), required=False)
+        if response.returncode == 0 and not response.stderr:
+            check_first_marker(response.stdout, pid, probe)
+            break
+        if (response.returncode != 1 or response.stdout
+                or not response.stderr.strip().endswith(b': No such file or directory')):
+            raise ValueError('resume_android_first_marker_read')
+        index += 1
+        time.sleep(min(.2, remaining()))
+    api = sim.configuration['api']
+    if app_pid(bounded,'resume-before-confirm',api) != str(pid):
+        raise ValueError('resume_android_pid_changed')
+    checked_launch(bounded('resume-confirm',ANDROID_LAUNCH).stdout.decode(), confirm=True)
+    if app_pid(bounded,'resume-after-confirm',api) != str(pid):
+        raise ValueError('resume_android_pid_changed')
+    remaining()
+
+
 def run_android(sim, flutter, step, client):
     probe = secrets.token_hex(16)
     step('resume-storage',[*flutter,'drive','--driver=test_driver/integration_test.dart','--target=integration_test/native_storage_test.dart','-d',sim.serial,'--no-pub','--no-dds','--keep-app-running','-v'])
@@ -94,12 +156,12 @@ def run_android(sim, flutter, step, client):
     step('resume-build', [*flutter,'build','apk','--debug','--no-pub','--target=' + TARGET,'--dart-define=IM_MOBILE_RESUME_PROBE_ID=' + probe])
     sim.adb('resume-install',['install','-r',str(client / 'build/app/outputs/flutter-apk/app-debug.apk')])
     sim.stop_app('resume-before');sim.adb('resume-clear-log',['logcat','-c'])
-    launch = ['am','start','-W','-a','android.intent.action.MAIN','-c','android.intent.category.LAUNCHER','-n',PACKAGE + '/.MainActivity']
-    def checked_launch(raw):
-        if 'Status: ok' not in raw or PACKAGE + '/.MainActivity' not in raw or 'Error:' in raw:raise ValueError('resume_android_launch_unverified')
-    checked_launch(sim.adb('resume-start',['shell',shlex.join(launch)]).stdout.decode())
+    initial = sim.adb('resume-start', ANDROID_LAUNCH)
+    slow = checked_launch(initial.stdout.decode(), allow_timeout=True)
     pid = int(app_pid(sim.adb,'resume-pid',sim.configuration['api']))
     end = time.monotonic()+45
+    if slow:
+        confirm_slow_start(sim, pid, probe, min(end, time.monotonic()+15))
     while True:
         logs = sim.adb('resume-vm',['logcat','-d','-v','brief','-s','flutter']).stdout.decode(errors='replace')
         try:guest,path = vm_service(logs,pid);break
@@ -120,7 +182,7 @@ def run_android(sim, flutter, step, client):
     def identity(value):
         if app_pid(adb,'pid-' + str(len(result['phases'])),sim.configuration['api'])!=str(value):raise ValueError('resume_android_pid_changed')
     try:
-        runner(result,sim.out,probe,read,identity,lambda phase:adb(phase,['shell','input','keyevent','KEYCODE_HOME']),lambda phase:checked_launch(adb(phase,['shell',shlex.join(launch)]).stdout.decode()),lambda:step('resume-driver',[*flutter,'drive','--driver=test_driver/integration_test.dart','--target=' + TARGET,'--use-existing-app=http://127.0.0.1:' + forward + path,'-d',sim.serial,'--no-pub','--no-dds','--keep-app-running','-v'],600))
+        runner(result,sim.out,probe,read,identity,lambda phase:adb(phase,['shell','input','keyevent','KEYCODE_HOME']),lambda phase:checked_launch(adb(phase,ANDROID_LAUNCH).stdout.decode()),lambda:step('resume-driver',[*flutter,'drive','--driver=test_driver/integration_test.dart','--target=' + TARGET,'--use-existing-app=http://127.0.0.1:' + forward + path,'-d',sim.serial,'--no-pub','--no-dds','--keep-app-running','-v'],600))
     finally:
         sim.state['mobile_resume'] = result;sim.save()
         sim.adb('resume-forward-remove',['forward','--remove','tcp:' + forward]);sim.stop_app('resume-final')
