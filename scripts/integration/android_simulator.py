@@ -1,4 +1,6 @@
 """Scoped Android simulator checks. Only create and stop this run's empty AVD."""
+from contextlib import ExitStack
+import errno
 import hashlib
 import json
 import os
@@ -94,19 +96,45 @@ def package_installation(text):
     return {'uid':next(iter(uid)), 'first_install':installed[0].strip()}
 
 
-def available_ports():
-    for port in range(5554, 5684, 2):
-        first, second = socket.socket(), socket.socket()
-        try:
-            first.bind(('127.0.0.1', port)); second.bind(('127.0.0.1', port + 1))
+def _reserve_port(stack, port):
+    # A loopback UDP socket is the inter-runner lock for the TCP port of
+    # the same number. It stays bound across the probe -> service handoff.
+    # No shared files, stale locks or inherited descriptors after exec.
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', port))
+        chosen = probe.getsockname()[1]
+        lock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        lock.bind(('127.0.0.1', chosen))
+        return chosen
+
+
+def reserve_ports(leases):
+    for console in range(5554, 5684, 2):
+        with ExitStack() as pair:
+            try:
+                _reserve_port(pair, console)
+                _reserve_port(pair, console + 1)
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            leases.enter_context(pair.pop_all())
             break
-        except OSError:continue
-        finally:first.close(); second.close()
-    else:raise RuntimeError('no_available_android_console_pair')
-    with socket.socket() as server:
-        server.bind(('127.0.0.1', 0)); adb = server.getsockname()[1]
-    if adb in (5037, port, port + 1):return available_ports()
-    return port, adb
+    else:
+        raise RuntimeError('no_available_android_console_pair')
+
+    for _ in range(64):
+        with ExitStack() as server:
+            try:
+                adb = _reserve_port(server, 0)
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            if adb != 5037 and not 5554 <= adb <= 5683:
+                leases.enter_context(server.pop_all())
+                return console, adb
+    raise RuntimeError('no_available_android_adb_port')
 
 
 def boot_probe(argv, env, cwd):
@@ -125,11 +153,13 @@ class AndroidSimulator:
         self.state.update(name=self.name, configuration=configuration, commands=[], service_exits=[], boot_poll=[])
         for name in ('avds', 'emulator-home', 'emulator-tmp'):(self.private / name).mkdir(mode=0o700)
         self.env.update(ANDROID_AVD_HOME=str(self.private / 'avds'), ANDROID_EMULATOR_HOME=str(self.private / 'emulator-home'), ANDROID_TMP=str(self.private / 'emulator-tmp'))
-        self.console, self.port = available_ports()
-        self.env.update(ANDROID_ADB_SERVER_PORT=str(self.port), ADB_SERVER_SOCKET='tcp:127.0.0.1:' + str(self.port))
-        self.state.update(console_port=self.console, adb_server_port=self.port)
-        self.adb_base = [str(args.android_sdk / 'platform-tools/adb'), '-P', str(self.port)]
-        self.save()
+        with ExitStack() as leases:
+            self.console, self.port = reserve_ports(leases)
+            self.env.update(ANDROID_ADB_SERVER_PORT=str(self.port), ADB_SERVER_SOCKET='tcp:127.0.0.1:' + str(self.port))
+            self.state.update(console_port=self.console, adb_server_port=self.port)
+            self.adb_base = [str(args.android_sdk / 'platform-tools/adb'), '-P', str(self.port)]
+            self.save()
+            self._port_leases = leases.pop_all()
 
     def adb(self, label, arguments, required=True, binary=False):
         if self.serial is None:raise RuntimeError('owned_android_serial_not_ready')
@@ -285,4 +315,6 @@ class AndroidSimulator:
                 self.state['service_exits'].append({'name':e['name'],'pid':p.pid,'actual_exit':p.returncode})
             except Exception as exc:failures.append(e['name'] + ':' + type(exc).__name__ + ':' + str(exc))
             finally:e['stream'].close()
+        if all(e['process'].poll() is not None for e in self.services):
+            self._port_leases.close()
         self.state['cleanup_failures']=failures; self.save(); return failures
