@@ -43,3 +43,11 @@ class MobileEvidenceTests(unittest.TestCase):
             with self.assertRaises(EvidenceError):
                 verify_vault(dict(vault_distinct_processes=True,vault_cleanup_verified=True),
                              dict(write='NATIVE_VAULT_PROBE phase=write runtime_pid=123',verify=bad))
+
+    def test_keep_install_only_for_exported_ios_test_probes(self):
+        from integration.mobile_case_evidence import ios_probe_args
+        args=['test','integration_test/native_storage_test.dart']
+        self.assertEqual(ios_probe_args('resume-storage',args,True),args+['--no-uninstall'])
+        self.assertEqual(ios_probe_args('activity',args,False),args)
+        self.assertEqual(ios_probe_args('shared',args,True),args)
+        self.assertEqual(ios_probe_args('resume-driver',['drive'],True),['drive'])

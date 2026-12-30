@@ -1,5 +1,4 @@
 """Capture only installed, credential-free test apps before the next Flutter install."""
-import hashlib
 import re
 import zipfile
 from pathlib import Path
@@ -11,6 +10,13 @@ PACKAGE = 'com.enterpriseim.client'
 TARGETS = {'activity':'mobile_lifecycle', 'vault-write':'secure_storage',
            'vault-verify':'secure_storage', 'resume-storage':'native_storage',
            'resume-driver':'mobile_resume'}
+
+
+def ios_probe_args(name, args, exporting):
+    # flutter test normally uninstalls before the host can inspect the app.
+    if exporting and name in TARGETS and args[:1]==['test']:
+        return [*args, '--no-uninstall']
+    return args
 
 
 def capture(out, name, result, *, android=None, simctl=None):
@@ -125,6 +131,8 @@ def derive(result, base, record, cases, by_name, file, ref):
         if name.startswith('vault-'):
             expected += ['--dart-define=IM_VAULT_PROBE_ID='+namespace,
                          '--dart-define=IM_VAULT_PROBE_PHASE='+name[6:]]
+        if not drive:
+            expected.append('--no-uninstall')
         require(argv==expected,'probe_command_mismatch')
         stdout=file(name+'.log',c['stdout_sha256'])
         logs[name]=stdout.read_text()

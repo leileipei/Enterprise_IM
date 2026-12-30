@@ -114,6 +114,8 @@ def main():
         return json.loads(simctl(['list', 'devices', '--json']))
 
     def step(name, arguments, required=True, timeout=600):
+        from integration.mobile_case_evidence import ios_probe_args
+        arguments = ios_probe_args(name,arguments,args.export_acceptance and args.verify_mobile_resume)
         command = [str(args.flutter_sdk / 'bin/cache/dart-sdk/bin/dart'), str(args.flutter_sdk / 'bin/cache/flutter_tools.snapshot'), *arguments]
         event = run_command(name, 'mobile', commit, command, client, env, out / (name + '.log'), time.monotonic() + timeout, registry)
         item = {'name': name, 'argv': command, 'actual_exit': event.exit_code, 'failures': event.failures, 'stdout_sha256': digest(event.log) if event.log.exists() else None, 'stderr_sha256': digest(str(event.log) + '.stderr') if Path(str(event.log) + '.stderr').exists() else None}
