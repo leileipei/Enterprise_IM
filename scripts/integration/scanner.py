@@ -149,7 +149,7 @@ def prepare_scanner(bundle,tools,registry,private,deadline,*,required_validity_s
                 env={'PATH':'/opt/homebrew/bin:/usr/bin:/bin','LANG':'C.UTF-8','TZ':'UTC'},stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
         fingerprint=process_fingerprint(proc.pid)
         if not fingerprint:raise ValueError('scanner_process_not_registered')
-        registry.add(ResourceRef('process',registry.owner,str(proc.pid),fingerprint))
+        registry.add(ResourceRef('process',registry.owner,str(proc.pid),fingerprint),child=proc)
         while True:
             if proc.poll() is not None:raise ValueError('scanner_start_failed')
             try:
