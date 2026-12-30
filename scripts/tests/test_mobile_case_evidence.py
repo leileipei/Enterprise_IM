@@ -51,3 +51,10 @@ class MobileEvidenceTests(unittest.TestCase):
         self.assertEqual(ios_probe_args('activity',args,False),args)
         self.assertEqual(ios_probe_args('shared',args,True),args)
         self.assertEqual(ios_probe_args('resume-driver',['drive'],True),['drive'])
+
+    def test_restore_default_uninstall_between_ios_test_installs(self):
+        from integration.mobile_case_evidence import finish_ios_probe
+        calls=[]
+        finish_ios_probe('resume-storage','owned-id',calls.append)
+        finish_ios_probe('resume-driver','owned-id',calls.append)
+        self.assertEqual(calls,[['uninstall','owned-id','com.enterpriseim.client']])

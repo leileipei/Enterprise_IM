@@ -19,6 +19,13 @@ def ios_probe_args(name, args, exporting):
     return args
 
 
+def finish_ios_probe(name, udid, simctl):
+    # Restore flutter test's normal uninstall before the next test. In
+    # particular, the resume controller must not bind the storage app's data.
+    if name in TARGETS and name!='resume-driver':
+        simctl(['uninstall',udid,PACKAGE])
+
+
 def capture(out, name, result, *, android=None, simctl=None):
     if name not in TARGETS:
         return
@@ -45,6 +52,8 @@ def capture(out, name, result, *, android=None, simctl=None):
         require(not any(Path(p).name in ('cross-input.json','owned_backend.json') for p in z.namelist()),
                 'probe_private_asset')
     result.setdefault('installed_probes',{})[name] = digest(target)
+    if android is None:
+        finish_ios_probe(name,result['simulator']['udid'],simctl)
 
 
 def verify_vault(row, logs):
