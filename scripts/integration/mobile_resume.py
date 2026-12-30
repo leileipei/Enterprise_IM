@@ -12,6 +12,7 @@ import time
 from .android_mobile_boundary import vm_service
 
 PHASES = ['pause-read','resume-fresh','pause-revoke','resume-revoke','pause-terminal','resume-terminal','done']
+IOS_DRIVE_TIMEOUT = 900
 TARGET = 'integration_test/mobile_resume_test.dart'
 PACKAGE = 'com.enterpriseim.client'
 
@@ -23,10 +24,14 @@ def verify_report(report, pid, probe, phases, driver):
         raise ValueError('mobile_resume_unverified')
 
 
-def control(result, out, probe, stopped, read, identity, home, front):
+def control(result, out, probe, stopped, read, identity, home, front, *, install_deadline=None):
     try:
+        started = time.monotonic()
         for phase in PHASES:
-            end = time.monotonic() + 100
+            # iOS drive builds and installs before the app can write its first marker.
+            # Share that bounded command deadline only until the first native event.
+            installing = phase == PHASES[0] and install_deadline is not None
+            end = install_deadline if installing else time.monotonic() + 100
             while not stopped.is_set():
                 data = read()
                 if stopped.is_set():return
@@ -43,6 +48,8 @@ def control(result, out, probe, stopped, read, identity, home, front):
             if stopped.is_set():return
             identity(pid)
             if stopped.is_set():return
+            if installing:
+                result['first_marker_ms'] = round((time.monotonic() - started) * 1000)
             result['pid'] = pid
             result['phases'].append(phase)
             (out / ('resume-phase-' + phase + '.json')).write_text(json.dumps(data,indent=2) + '\n')
@@ -54,9 +61,11 @@ def control(result, out, probe, stopped, read, identity, home, front):
     except Exception as exc:result['error'] = type(exc).__name__ + ':' + str(exc)
 
 
-def runner(result, out, probe, read, identity, home, front, drive):
+def runner(result, out, probe, read, identity, home, front, drive, *, install_timeout=None):
     stopped = threading.Event()
-    thread = threading.Thread(target=control,args=(result,out,probe,stopped,read,identity,home,front),name='owned-mobile-resume-controller')
+    deadline = time.monotonic() + install_timeout if install_timeout is not None else None
+    thread = threading.Thread(target=control, args=(result,out,probe,stopped,read,identity,home,front),
+                              kwargs={'install_deadline':deadline}, name='owned-mobile-resume-controller')
     thread.start()
     try:
         drive()
@@ -147,7 +156,8 @@ def run_ios(udid, private, out, env, step, state, save):
         if 'All tests passed!' not in (out / 'resume-storage.log').read_text():raise ValueError('native_storage_unverified')
         # One standard driver owns install/launch. Controller waits for its own
         # nonce file, so no synthetic lifecycle or synthetic focus is injected.
-        runner(result,out,probe,read,identity,lambda phase:simctl(phase,['launch',udid,'com.apple.mobilesafari']),lambda phase:simctl(phase,['launch',udid,PACKAGE]),lambda:step('resume-driver',['drive','--driver=test_driver/integration_test.dart','--target=' + TARGET,'-d',udid,'--no-pub','--no-dds','--keep-app-running','--dart-define=IM_MOBILE_RESUME_PROBE_ID=' + probe,'-v'],timeout=900))
+        runner(result,out,probe,read,identity,lambda phase:simctl(phase,['launch',udid,'com.apple.mobilesafari']),lambda phase:simctl(phase,['launch',udid,PACKAGE]),lambda:step('resume-driver',['drive','--driver=test_driver/integration_test.dart','--target=' + TARGET,'-d',udid,'--no-pub','--no-dds','--keep-app-running','--dart-define=IM_MOBILE_RESUME_PROBE_ID=' + probe,'-v'],timeout=IOS_DRIVE_TIMEOUT),
+               install_timeout=IOS_DRIVE_TIMEOUT)
     finally:
         state['mobile_resume'] = result;save()
         simctl('stop',['terminate',udid,PACKAGE],False)
