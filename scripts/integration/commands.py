@@ -54,6 +54,11 @@ def run_command(name: str,kind: str,source_commit: str,argv: List[str],cwd: Path
             raise ValueError('unexpected_signer_command')
         java = (Path(env['JAVA_HOME']) / 'bin/java').resolve(strict=True)
         java_hash = hashlib.sha256(java.read_bytes()).hexdigest()
+        # HotSpot can chdir to hsperfdata while creating the shared file.
+        # Keep counters process-local for this verifier only. No additional
+        # directory is trusted, and the build JVM's environment is unchanged.
+        options = env.get('JAVA_TOOL_OPTIONS', '')
+        env = dict(env, JAVA_TOOL_OPTIONS=(options + ' -XX:+PerfDisableSharedMem').strip())
     log=Path(log);log.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
     proc=None;fingerprint=None;registered=False;failure=[]
     fd=os.open(log,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)

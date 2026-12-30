@@ -90,3 +90,19 @@ class SignerTests(unittest.TestCase):
             signal.assert_not_called()
             reg.add.assert_not_called()
             self.proc.wait.assert_called_once()
+
+    def test_signer_keeps_jvm_performance_data_process_local(self):
+        self.cwd.mkdir()
+        env = {'JAVA_HOME':str(self.java.parents[1]), 'ANDROID_SDK_ROOT':str(self.sdk),
+               'JAVA_TOOL_OPTIONS':'-Duser.home=/example'}
+        argv = [str(self.sdk/'build-tools/36.0.0/apksigner'), 'verify', '--verbose', '--print-certs',
+                str(self.cwd/'build/app/outputs/flutter-apk/app-release.apk')]
+        self.proc.poll.return_value = 0
+        self.proc.returncode = 0
+        with patch.object(commands.subprocess, 'Popen', return_value=self.proc) as launch, \
+             patch.object(commands, 'signer_identity', return_value=self.final):
+            commands.run_command('signature', 'mobile-android', 'abc', argv, self.cwd,
+                                 env, self.cwd/'log', time.monotonic()+10, Mock(commit='abc'))
+            self.assertEqual(launch.call_args.kwargs['env']['JAVA_TOOL_OPTIONS'],
+                             '-Duser.home=/example -XX:+PerfDisableSharedMem')
+            self.assertEqual(env['JAVA_TOOL_OPTIONS'], '-Duser.home=/example')
